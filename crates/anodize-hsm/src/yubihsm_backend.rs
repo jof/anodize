@@ -8,6 +8,7 @@
 use secrecy::{ExposeSecret, SecretString};
 use sha2::Digest as _;
 
+use crate::yubihsm_usb as usb;
 use crate::{
     BackupResult, BackupTarget, Hsm, HsmAuditEntry, HsmAuditSnapshot, HsmBackend, HsmBackup,
     HsmDeviceInfo, HsmError, HsmInventory, KeyHandle, KeySpec, Result, SignMech, SlotTokenInfo,
@@ -39,8 +40,7 @@ impl YubiHsmBackend {
 impl HsmBackend for YubiHsmBackend {
     fn list_tokens(&self) -> Result<Vec<SlotTokenInfo>> {
         // Enumerate connected YubiHSM2 devices by USB serial (no auth needed).
-        let serials = yubihsm::connector::usb::Devices::serial_numbers()
-            .map_err(|e| HsmError::BackendError(format!("USB enumerate: {e}")))?;
+        let serials = usb::serial_numbers()?;
 
         if serials.is_empty() {
             return Ok(vec![]);
@@ -51,16 +51,13 @@ impl HsmBackend for YubiHsmBackend {
             let serial_str = format!("{serial}");
             // Try connecting to get firmware version.
             // First try factory default auth, then a dummy connect just for device_info.
-            let connector = yubihsm::Connector::usb(&yubihsm::UsbConfig {
-                serial: Some(*serial),
-                ..Default::default()
-            });
-            let creds = yubihsm::Credentials::from_password(
+
+            let (model, needs_bootstrap) = match usb::open(
+                *serial,
                 DEFAULT_AUTH_KEY_ID,
                 DEFAULT_AUTH_PASSWORD.as_bytes(),
-            );
-
-            let (model, needs_bootstrap) = match yubihsm::Client::open(connector, creds, true) {
+                true,
+            ) {
                 Ok(client) => {
                     let info = client.device_info().ok();
                     let fw = info
@@ -98,8 +95,7 @@ impl HsmBackend for YubiHsmBackend {
 
     fn probe_token(&self, _label: &str) -> Result<bool> {
         // YubiHSM2 doesn't have per-token labels.  Probe by enumerating USB serials.
-        let serials = yubihsm::connector::usb::Devices::serial_numbers()
-            .map_err(|e| HsmError::BackendError(format!("USB enumerate: {e}")))?;
+        let serials = usb::serial_numbers()?;
         Ok(!serials.is_empty())
     }
 
@@ -107,21 +103,22 @@ impl HsmBackend for YubiHsmBackend {
         // Derive credentials from the SSS-reconstructed PIN.
         // Auth key ID 2 is the anodize-managed key created during bootstrap.
         // With multiple devices, try each until one accepts the anodize auth key.
-        let serials = yubihsm::connector::usb::Devices::serial_numbers()
-            .map_err(|e| HsmError::BackendError(format!("USB enumerate: {e}")))?;
+        let serials = usb::serial_numbers()?;
 
         let mut last_err = String::new();
         for serial in &serials {
-            let connector = yubihsm::Connector::usb(&yubihsm::UsbConfig {
-                serial: Some(*serial),
-                ..Default::default()
-            });
-            let creds = yubihsm::Credentials::from_password(
+            match usb::open(
+                *serial,
                 ANODIZE_AUTH_KEY_ID,
                 pin.expose_secret().as_bytes(),
-            );
-            match yubihsm::Client::open(connector, creds, true) {
-                Ok(client) => return Ok(Box::new(YubiHsmSession { client })),
+                true,
+            ) {
+                Ok(client) => {
+                    return Ok(Box::new(YubiHsmSession {
+                        client,
+                        serial: *serial,
+                    }))
+                }
                 Err(e) => last_err = format!("serial {serial}: {e}"),
             }
         }
@@ -136,35 +133,30 @@ impl HsmBackend for YubiHsmBackend {
         let serial: yubihsm::device::SerialNumber = device_id
             .parse()
             .map_err(|e| HsmError::BackendError(format!("invalid YubiHSM serial: {e}")))?;
-        let connector = yubihsm::Connector::usb(&yubihsm::UsbConfig {
-            serial: Some(serial),
-            ..Default::default()
-        });
-        let creds = yubihsm::Credentials::from_password(
+        let client = usb::open(
+            serial,
             ANODIZE_AUTH_KEY_ID,
             pin.expose_secret().as_bytes(),
-        );
-        let client = yubihsm::Client::open(connector, creds, true).map_err(|e| {
+            true,
+        )
+        .map_err(|e| {
             HsmError::BackendError(format!(
                 "YubiHSM open_session_by_id: serial {device_id}: {e}"
             ))
         })?;
-        Ok(Box::new(YubiHsmSession { client }))
+        Ok(Box::new(YubiHsmSession { client, serial }))
     }
 
     fn query_bootstrap_audit_log(&self, slot_id: u64) -> Option<(u8, u8)> {
-        let serials = yubihsm::connector::usb::Devices::serial_numbers().ok()?;
+        let serials = usb::serial_numbers().ok()?;
         let serial = serials.get(slot_id as usize)?;
-        let cfg = yubihsm::UsbConfig {
-            serial: Some(*serial),
-            ..Default::default()
-        };
-        let connector = yubihsm::Connector::usb(&cfg);
-        let creds = yubihsm::Credentials::from_password(
+        let client = usb::open(
+            *serial,
             DEFAULT_AUTH_KEY_ID,
             DEFAULT_AUTH_PASSWORD.as_bytes(),
-        );
-        let client = yubihsm::Client::open(connector, creds, false).ok()?;
+            false,
+        )
+        .ok()?;
         let di = client.device_info().ok()?;
         Some((di.log_store_used, di.log_store_capacity))
     }
@@ -177,8 +169,7 @@ impl HsmBackend for YubiHsmBackend {
         _label: &str,
     ) -> Result<Box<dyn Hsm>> {
         // Resolve slot_id (index from list_tokens) to a specific USB serial.
-        let serials = yubihsm::connector::usb::Devices::serial_numbers()
-            .map_err(|e| HsmError::BackendError(format!("USB enumerate: {e}")))?;
+        let serials = usb::serial_numbers()?;
         let serial = serials.get(slot_id as usize).ok_or_else(|| {
             HsmError::BackendError(format!(
                 "slot_id {slot_id} out of range ({} devices)",
@@ -187,17 +178,14 @@ impl HsmBackend for YubiHsmBackend {
         })?;
 
         // 1. Connect with factory-default credentials to the specific device.
-        let usb_cfg = yubihsm::UsbConfig {
-            serial: Some(*serial),
-            ..Default::default()
-        };
-        let connector = yubihsm::Connector::usb(&usb_cfg);
-        let creds = yubihsm::Credentials::from_password(
+
+        let client = usb::open(
+            *serial,
             DEFAULT_AUTH_KEY_ID,
             DEFAULT_AUTH_PASSWORD.as_bytes(),
-        );
-
-        let client = yubihsm::Client::open(connector, creds, true).map_err(|e| {
+            true,
+        )
+        .map_err(|e| {
             HsmError::BackendError(format!("YubiHSM bootstrap connect ({serial}): {e}"))
         })?;
 
@@ -343,15 +331,18 @@ impl HsmBackend for YubiHsmBackend {
         tracing::info!("YubiHSM bootstrap: deleted factory auth key {DEFAULT_AUTH_KEY_ID}");
 
         // 4. Reconnect with the new credentials to the same device.
-        let connector2 = yubihsm::Connector::usb(&usb_cfg);
-        let new_creds = yubihsm::Credentials::from_password(
+        let client2 = usb::open(
+            *serial,
             ANODIZE_AUTH_KEY_ID,
             user_pin.expose_secret().as_bytes(),
-        );
-        let client2 = yubihsm::Client::open(connector2, new_creds, true)
-            .map_err(|e| HsmError::BackendError(format!("YubiHSM reconnect ({serial}): {e}")))?;
+            true,
+        )
+        .map_err(|e| HsmError::BackendError(format!("YubiHSM reconnect ({serial}): {e}")))?;
 
-        Ok(Box::new(YubiHsmSession { client: client2 }))
+        Ok(Box::new(YubiHsmSession {
+            client: client2,
+            serial: *serial,
+        }))
     }
 }
 
@@ -360,6 +351,7 @@ impl HsmBackend for YubiHsmBackend {
 /// An authenticated native session to a YubiHSM2 device.
 pub(crate) struct YubiHsmSession {
     client: yubihsm::Client,
+    serial: yubihsm::device::SerialNumber,
 }
 
 impl Hsm for YubiHsmSession {
@@ -475,7 +467,7 @@ impl Hsm for YubiHsmSession {
                     "YubiHSM2 (fw {}.{}.{})",
                     info.major_version, info.minor_version, info.build_version
                 ),
-                serial_number: format!("{}", info.serial_number),
+                serial_number: self.serial.to_string(),
                 login_required: false,
                 user_pin_initialized: true,
                 user_pin_locked: false,
@@ -580,29 +572,25 @@ impl YubiHsmBackupImpl {
         let serial: yubihsm::device::SerialNumber = serial_str
             .parse()
             .map_err(|e| HsmError::BackendError(format!("invalid serial '{serial_str}': {e}")))?;
-        let cfg = yubihsm::UsbConfig {
-            serial: Some(serial),
-            ..Default::default()
-        };
 
         // Try anodize auth first — already bootstrapped.
-        let connector = yubihsm::Connector::usb(&cfg);
-        let anodize_creds = yubihsm::Credentials::from_password(
+        if let Ok(client) = usb::open(
+            serial,
             ANODIZE_AUTH_KEY_ID,
             pin.expose_secret().as_bytes(),
-        );
-        if let Ok(client) = yubihsm::Client::open(connector, anodize_creds, true) {
+            true,
+        ) {
             return Ok(client);
         }
 
         // Fall back to factory default auth — device needs bootstrapping.
-        let connector2 = yubihsm::Connector::usb(&cfg);
-        let default_creds = yubihsm::Credentials::from_password(
+        let client = usb::open(
+            serial,
             DEFAULT_AUTH_KEY_ID,
             DEFAULT_AUTH_PASSWORD.as_bytes(),
-        );
-        let client = yubihsm::Client::open(connector2, default_creds, true)
-            .map_err(|e| HsmError::BackendError(format!("connect to {serial_str}: {e}")))?;
+            true,
+        )
+        .map_err(|e| HsmError::BackendError(format!("connect to {serial_str}: {e}")))?;
 
         // Install anodize auth key derived from PIN.
         let auth_key =
@@ -641,12 +629,13 @@ impl YubiHsmBackupImpl {
         tracing::info!(serial_str, "ensure_bootstrapped: deleted factory auth key");
 
         // Reconnect with anodize credentials (factory key is gone).
-        let connector3 = yubihsm::Connector::usb(&cfg);
-        let new_creds = yubihsm::Credentials::from_password(
+        usb::open(
+            serial,
             ANODIZE_AUTH_KEY_ID,
             pin.expose_secret().as_bytes(),
-        );
-        yubihsm::Client::open(connector3, new_creds, true).map_err(|e| {
+            true,
+        )
+        .map_err(|e| {
             HsmError::BackendError(format!(
                 "ensure_bootstrapped reconnect to {serial_str}: {e}"
             ))
@@ -656,88 +645,79 @@ impl YubiHsmBackupImpl {
 
 impl HsmBackup for YubiHsmBackupImpl {
     fn enumerate_backup_targets(&self, pin: Option<&SecretString>) -> Result<Vec<BackupTarget>> {
-        let serials = yubihsm::connector::usb::Devices::serial_numbers()
-            .map_err(|e| HsmError::BackendError(format!("USB enumeration: {e}")))?;
+        let serials = usb::serial_numbers()?;
 
         let mut targets = Vec::with_capacity(serials.len());
         for serial in serials {
             let serial_str = format!("{serial}");
 
-            let cfg = yubihsm::UsbConfig {
-                serial: Some(serial),
-                ..Default::default()
-            };
-
             // Try factory-default auth first to probe the device.
-            let connector = yubihsm::Connector::usb(&cfg);
-            let default_creds = yubihsm::Credentials::from_password(
+
+            let (description, needs_bootstrap, has_wrap, has_signing) = match usb::open(
+                serial,
                 DEFAULT_AUTH_KEY_ID,
                 DEFAULT_AUTH_PASSWORD.as_bytes(),
-            );
-
-            let (description, needs_bootstrap, has_wrap, has_signing) =
-                match yubihsm::Client::open(connector, default_creds, false) {
-                    Ok(client) => {
-                        let fw = match client.device_info() {
-                            Ok(info) => format!(
-                                "YubiHSM2 fw {}.{}.{}",
-                                info.major_version, info.minor_version, info.build_version
-                            ),
-                            Err(_) => "YubiHSM2".to_string(),
-                        };
-                        let has_wrap =
-                            Self::has_object(&client, WRAP_KEY_ID, yubihsm::object::Type::WrapKey);
-                        let has_signing = Self::has_object(
-                            &client,
-                            SIGNING_KEY_ID,
-                            yubihsm::object::Type::AsymmetricKey,
-                        );
-                        (fw, true, has_wrap, has_signing)
-                    }
-                    Err(_) => {
-                        // Factory auth failed — device is bootstrapped.
-                        // Try anodize auth if a PIN was provided.
-                        if let Some(pin) = pin {
-                            let connector2 = yubihsm::Connector::usb(&cfg);
-                            let creds = yubihsm::Credentials::from_password(
-                                ANODIZE_AUTH_KEY_ID,
-                                pin.expose_secret().as_bytes(),
-                            );
-                            match yubihsm::Client::open(connector2, creds, false) {
-                                Ok(client) => {
-                                    let fw = match client.device_info() {
-                                        Ok(info) => format!(
-                                            "YubiHSM2 fw {}.{}.{}",
-                                            info.major_version,
-                                            info.minor_version,
-                                            info.build_version
-                                        ),
-                                        Err(_) => "YubiHSM2".to_string(),
-                                    };
-                                    let has_wrap = Self::has_object(
-                                        &client,
-                                        WRAP_KEY_ID,
-                                        yubihsm::object::Type::WrapKey,
-                                    );
-                                    let has_signing = Self::has_object(
-                                        &client,
-                                        SIGNING_KEY_ID,
-                                        yubihsm::object::Type::AsymmetricKey,
-                                    );
-                                    (format!("{fw} (bootstrapped)"), false, has_wrap, has_signing)
-                                }
-                                Err(_) => (
-                                    "YubiHSM2 (bootstrapped, auth failed)".to_string(),
-                                    false,
-                                    false,
-                                    false,
-                                ),
+                false,
+            ) {
+                Ok(client) => {
+                    let fw = match client.device_info() {
+                        Ok(info) => format!(
+                            "YubiHSM2 fw {}.{}.{}",
+                            info.major_version, info.minor_version, info.build_version
+                        ),
+                        Err(_) => "YubiHSM2".to_string(),
+                    };
+                    let has_wrap =
+                        Self::has_object(&client, WRAP_KEY_ID, yubihsm::object::Type::WrapKey);
+                    let has_signing = Self::has_object(
+                        &client,
+                        SIGNING_KEY_ID,
+                        yubihsm::object::Type::AsymmetricKey,
+                    );
+                    (fw, true, has_wrap, has_signing)
+                }
+                Err(_) => {
+                    // Factory auth failed — device is bootstrapped.
+                    // Try anodize auth if a PIN was provided.
+                    if let Some(pin) = pin {
+                        match usb::open(
+                            serial,
+                            ANODIZE_AUTH_KEY_ID,
+                            pin.expose_secret().as_bytes(),
+                            false,
+                        ) {
+                            Ok(client) => {
+                                let fw = match client.device_info() {
+                                    Ok(info) => format!(
+                                        "YubiHSM2 fw {}.{}.{}",
+                                        info.major_version, info.minor_version, info.build_version
+                                    ),
+                                    Err(_) => "YubiHSM2".to_string(),
+                                };
+                                let has_wrap = Self::has_object(
+                                    &client,
+                                    WRAP_KEY_ID,
+                                    yubihsm::object::Type::WrapKey,
+                                );
+                                let has_signing = Self::has_object(
+                                    &client,
+                                    SIGNING_KEY_ID,
+                                    yubihsm::object::Type::AsymmetricKey,
+                                );
+                                (format!("{fw} (bootstrapped)"), false, has_wrap, has_signing)
                             }
-                        } else {
-                            ("YubiHSM2 (bootstrapped)".to_string(), false, false, false)
+                            Err(_) => (
+                                "YubiHSM2 (bootstrapped, auth failed)".to_string(),
+                                false,
+                                false,
+                                false,
+                            ),
                         }
+                    } else {
+                        ("YubiHSM2 (bootstrapped)".to_string(), false, false, false)
                     }
-                };
+                }
+            };
 
             targets.push(BackupTarget {
                 identifier: serial_str,
@@ -877,18 +857,13 @@ impl HsmBackup for YubiHsmBackupImpl {
         let serial: yubihsm::device::SerialNumber = device_id
             .parse()
             .map_err(|e| HsmError::BackendError(format!("invalid serial '{device_id}': {e}")))?;
-        let cfg = yubihsm::UsbConfig {
-            serial: Some(serial),
-            ..Default::default()
-        };
-        let connector = yubihsm::Connector::usb(&cfg);
-        let creds = yubihsm::Credentials::from_password(
+        let mut client = usb::open(
+            serial,
             ANODIZE_AUTH_KEY_ID,
             old_pin.expose_secret().as_bytes(),
-        );
-        let mut client = yubihsm::Client::open(connector, creds, true).map_err(|e| {
-            HsmError::BackendError(format!("connect to {device_id} with old PIN: {e}"))
-        })?;
+            true,
+        )
+        .map_err(|e| HsmError::BackendError(format!("connect to {device_id} with old PIN: {e}")))?;
 
         // Drain audit log before mutating — force-audit blocks ops when full.
         if let Ok(log) = client.get_log_entries() {
@@ -928,30 +903,24 @@ fn probe_object(
 
 impl HsmInventory for YubiHsmBackend {
     fn enumerate_devices(&self) -> Result<Vec<HsmDeviceInfo>> {
-        let serials = yubihsm::connector::usb::Devices::serial_numbers()
-            .map_err(|e| HsmError::BackendError(format!("USB enumeration: {e}")))?;
+        let serials = usb::serial_numbers()?;
 
         let mut devices = Vec::with_capacity(serials.len());
         for serial in serials {
             let serial_str = format!("{serial}");
-
-            let cfg = yubihsm::UsbConfig {
-                serial: Some(serial),
-                ..Default::default()
-            };
 
             // Try factory-default auth to probe the device.
             // GET DEVICE INFO is a pre-auth command at the protocol level, but
             // the yubihsm crate's connector::Message is pub(crate), so we
             // cannot send raw commands.  Factory-default auth gives us full
             // device_info + object inventory for unbootstrapped devices.
-            let connector = yubihsm::Connector::usb(&cfg);
-            let default_creds = yubihsm::Credentials::from_password(
+
+            let info = match usb::open(
+                serial,
                 DEFAULT_AUTH_KEY_ID,
                 DEFAULT_AUTH_PASSWORD.as_bytes(),
-            );
-
-            let info = match yubihsm::Client::open(connector, default_creds, false) {
+                false,
+            ) {
                 Ok(client) => {
                     let (firmware, log_used, log_total) = match client.device_info() {
                         Ok(di) => (

@@ -55,5 +55,6 @@ time.workspace = true
 spki.workspace = true
 
 [dev-dependencies]
+anodize-hsm = { path = "../anodize-hsm", features = ["mockhsm"] }
 anodize-testkit = { path = "../anodize-testkit" }
 p256.workspace = true

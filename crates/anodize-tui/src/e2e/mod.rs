@@ -7,3 +7,4 @@
 mod ceremonies;
 mod compat;
 mod rig;
+mod yubihsm;

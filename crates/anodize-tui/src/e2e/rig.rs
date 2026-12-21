@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
+use anodize_hsm::yubihsm_usb::mock::Bus;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{backend::TestBackend, Terminal};
 
@@ -112,6 +113,8 @@ pub struct Rig {
     pub token_label: String,
     app: App,
     term: Terminal<TestBackend>,
+    /// The virtual USB bus, when the profile asks for YubiHSMs.
+    pub yubihsms: Option<Bus>,
     _hsm: MutexGuard<'static, ()>,
 }
 
@@ -129,6 +132,20 @@ impl Rig {
             label.clone(),
             &profile_toml(&label),
         ))
+    }
+
+    /// A machine like the one from `new`, but with factory-fresh YubiHSMs
+    /// plugged in and selected in the profile, as in production.
+    pub fn with_yubihsms(serials: &[&str]) -> Self {
+        let hsm = hsm_lock();
+        let bus = Bus::new();
+        for s in serials {
+            bus.plug_in(s);
+        }
+        let profile = profile_toml("anodize").replace("\"softhsm\"", "\"yubihsm\"");
+        let mut rig = Self::with_profile(hsm, next_seq(), "anodize".into(), &profile);
+        rig.yubihsms = Some(bus);
+        rig
     }
 
     /// The machine a release left behind: its disc, HSM token and shuttle, and
@@ -188,6 +205,7 @@ impl Rig {
             host,
             drive,
             token_label,
+            yubihsms: None,
             _hsm: hsm,
         };
         rig.mount_shuttle();

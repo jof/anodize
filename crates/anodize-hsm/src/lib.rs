@@ -1,5 +1,6 @@
 pub mod softhsm;
 pub mod yubihsm_backend;
+pub mod yubihsm_usb;
 
 pub use softhsm::{Pkcs11BackupImpl, Pkcs11Hsm, Pkcs11Module, SoftHsmBackend};
 pub use yubihsm_backend::YubiHsmBackend;

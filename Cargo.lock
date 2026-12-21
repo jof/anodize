@@ -91,6 +91,7 @@ name = "anodize-hsm"
 version = "0.1.0"
 dependencies = [
  "anodize-config",
+ "anodize-hsm",
  "anodize-testkit",
  "anyhow",
  "cryptoki",
@@ -678,6 +679,7 @@ dependencies = [
  "curve25519-dalek-derive",
  "digest 0.11.3",
  "fiat-crypto",
+ "rand_core 0.10.1",
  "rustc_version",
  "subtle",
  "zeroize",
@@ -862,7 +864,9 @@ checksum = "6ebaa1a2bf1290ab3bfe5a7b771d050ebffab2711c19a81691c683a5144a25de"
 dependencies = [
  "curve25519-dalek",
  "ed25519",
+ "rand_core 0.10.1",
  "sha2 0.11.0",
+ "signature",
  "subtle",
  "zeroize",
 ]
@@ -1200,6 +1204,21 @@ dependencies = [
  "cfg-if",
  "futures-util",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "k256"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "93f50113171a713f4a4231ef82eb26703607139b35dcb56241f0ceab2ae1f7d8"
+dependencies = [
+ "cpubits",
+ "ecdsa",
+ "elliptic-curve",
+ "primeorder",
+ "sha2 0.11.0",
+ "signature",
+ "wnaf",
 ]
 
 [[package]]
@@ -1967,6 +1986,7 @@ dependencies = [
  "pkcs1",
  "pkcs8",
  "rand_core 0.10.1",
+ "sha2 0.11.0",
  "signature",
  "spki",
  "zeroize",
@@ -2903,8 +2923,10 @@ dependencies = [
  "digest 0.11.3",
  "ecdsa",
  "ed25519",
+ "ed25519-dalek",
  "hmac",
  "hybrid-array",
+ "k256",
  "log",
  "p256",
  "p384",
@@ -2924,6 +2946,7 @@ dependencies = [
  "thiserror 2.0.20",
  "time",
  "uuid",
+ "x509-cert",
  "zeroize",
 ]
 

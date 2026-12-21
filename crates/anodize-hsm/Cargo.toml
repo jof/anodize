@@ -4,6 +4,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# Replace the USB bus with simulated YubiHSMs. Tests turn this on through their
+# dev-dependencies; without debug assertions it does not compile.
+mockhsm = ["yubihsm/mockhsm"]
+
 [dependencies]
 anodize-config = { path = "../anodize-config" }
 cryptoki.workspace = true
@@ -15,6 +20,7 @@ thiserror.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+anodize-hsm = { path = ".", features = ["mockhsm"] }
 anodize-testkit = { path = "../anodize-testkit" }
 anyhow.workspace = true
 getrandom.workspace = true
