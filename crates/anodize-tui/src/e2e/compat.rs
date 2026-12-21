@@ -204,3 +204,140 @@ fn a_disc_migrated_in_june_2026_reads_back() {
         assert_eq!(newest(&migrated, &f.name), f.data, "{}", f.name);
     }
 }
+
+// ── What we write ────────────────────────────────────────────────────────────
+
+/// A certificate with everything that must differ between two issuances blanked
+/// out: serial, dates (but not their distance or encoding), keys and signature.
+fn cert_shape(der: &[u8]) -> Vec<String> {
+    use der::{Encode, Tagged};
+    let cert = Certificate::from_der(der).unwrap();
+    let tbs = cert.tbs_certificate();
+    let v = tbs.validity();
+    let key = tbs.subject_public_key_info();
+    let mut out = vec![
+        format!("version {:?}", tbs.version()),
+        format!("serial {} octets", tbs.serial_number().as_bytes().len()),
+        format!("signature {:?}", tbs.signature()),
+        format!("issuer {}", hex::encode(tbs.issuer().to_der().unwrap())),
+        format!("subject {}", hex::encode(tbs.subject().to_der().unwrap())),
+        format!("times {:?} {:?}", v.not_before.tag(), v.not_after.tag()),
+        format!(
+            "lifetime {:?}",
+            v.not_after.to_unix_duration() - v.not_before.to_unix_duration()
+        ),
+        format!(
+            "key {:?} {} bits",
+            key.algorithm,
+            key.subject_public_key.bit_len()
+        ),
+        format!("outer signature {:?}", cert.signature_algorithm()),
+    ];
+    for e in tbs.extensions().into_iter().flatten() {
+        // Key identifiers are SHA-1 of a key. Keep only their encoding.
+        let value = e.extn_value.as_bytes();
+        let value = match e.extn_id.to_string().as_str() {
+            "2.5.29.14" | "2.5.29.35" => hex::encode(&value[..value.len() - 20]),
+            _ => hex::encode(value),
+        };
+        out.push(format!("extension {} {} {value}", e.extn_id, e.critical));
+    }
+    out
+}
+
+fn crl_shape(der: &[u8]) -> Vec<String> {
+    use der::{Encode, Tagged};
+    let crl: x509_cert::crl::CertificateList =
+        x509_cert::crl::CertificateList::from_der(der).unwrap();
+    let tbs = &crl.tbs_cert_list;
+    let next = tbs.next_update.as_ref().unwrap();
+    let mut out = vec![
+        format!("version {:?}", tbs.version),
+        format!(
+            "signature {:?} {:?}",
+            tbs.signature, crl.signature_algorithm
+        ),
+        format!("issuer {}", hex::encode(tbs.issuer.to_der().unwrap())),
+        format!(
+            "lifetime {:.0} days",
+            (next.to_unix_duration() - tbs.this_update.to_unix_duration()).as_secs_f64() / 86_400.0
+        ),
+    ];
+    // The one deliberate change: up to September 2026 CRLs used GeneralizedTime,
+    // but RFC 5280 §5.1.2.4 requires UTCTime through 2049.
+    assert!(matches!(
+        (tbs.this_update.tag(), next.tag()),
+        (der::Tag::UtcTime, der::Tag::UtcTime)
+            | (der::Tag::GeneralizedTime, der::Tag::GeneralizedTime)
+    ));
+    for r in tbs.revoked_certificates.iter().flatten() {
+        out.push(format!("revoked {:?}", r.crl_entry_extensions));
+    }
+    for e in tbs.crl_extensions.iter().flatten() {
+        let value = e.extn_value.as_bytes();
+        let value = match e.extn_id.to_string().as_str() {
+            "2.5.29.35" => hex::encode(&value[..value.len() - 20]),
+            "2.5.29.20" => "number".into(),
+            _ => hex::encode(value),
+        };
+        out.push(format!("extension {} {} {value}", e.extn_id, e.critical));
+    }
+    out
+}
+
+/// Relying parties pin and parse what this CA issues, so its shape may only
+/// change on purpose.
+#[test]
+fn issued_certificates_and_crls_have_not_changed_shape() {
+    let shuttle = |name: &str, file: &str| {
+        std::fs::read(fixture_dir(name).join("shuttle").join(file)).unwrap()
+    };
+    use der::Tagged;
+    // The fixture CA signs the CSR it signed back then.
+    let Some((mut rig, cards)) = Rig::from_fixture("2026-06") else {
+        return;
+    };
+    rig.setup();
+    std::fs::write(rig.shuttle.join("ops.csr"), shuttle("2026-06", "ops.csr")).unwrap();
+    rig.sign_csr(&cards[..2]);
+    let then = shuttle("2026-06", "ops.crt");
+    let now = rig.disc_file("OPS_1.CRT");
+    assert_eq!(cert_shape(&now), cert_shape(&then));
+    // Same CA key and subject key, so the key identifiers match exactly.
+    let ids = |der: &[u8]| {
+        let c = Certificate::from_der(der).unwrap();
+        c.tbs_certificate().extensions().unwrap().clone()
+    };
+    assert_eq!(ids(&now), ids(&then));
+    rig.back_to_menu();
+    rig.on("Select Operation", '4');
+    rig.on("Sign and write CRL", '1');
+    rig.unlock(&cards[..2]);
+    rig.wait("CRL #4 written");
+    assert_eq!(
+        crl_shape(&rig.disc_file("ROOT-CRL-004.CRL")),
+        crl_shape(&shuttle("2026-06", "root-crl-003.crl"))
+    );
+    assert_eq!(
+        x509_cert::crl::CertificateList::<x509_cert::certificate::Rfc5280>::from_der(
+            &rig.disc_file("ROOT-CRL-004.CRL")
+        )
+        .unwrap()
+        .tbs_cert_list
+        .this_update
+        .tag(),
+        der::Tag::UtcTime
+    );
+    drop(rig);
+
+    // A new root looks like the ones both releases made.
+    let mut rig = Rig::new().unwrap();
+    rig.setup_blank_disc();
+    rig.init_root(&["Alice", "Bob"], 2);
+    let root = cert_shape(&rig.disc_file("ROOT.CRT"));
+    let crl = crl_shape(&rig.disc_file("ROOT-CRL-001.CRL"));
+    for (release, crl_name) in [("v0.1.0", "root.crl"), ("2026-06", "root-crl-001.crl")] {
+        assert_eq!(root, cert_shape(&shuttle(release, "root.crt")), "{release}");
+        assert_eq!(crl, crl_shape(&shuttle(release, crl_name)), "{release}");
+    }
+}

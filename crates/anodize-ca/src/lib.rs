@@ -219,14 +219,21 @@ pub struct SubCaProfile {
     issuer: Name,
     subject: Name,
     path_len_constraint: Option<u8>,
+    cdp: Option<CrlDistributionPoints>,
 }
 
 impl SubCaProfile {
-    pub fn new(issuer: Name, subject: Name, path_len_constraint: Option<u8>) -> Self {
+    pub fn new(
+        issuer: Name,
+        subject: Name,
+        path_len_constraint: Option<u8>,
+        cdp: Option<CrlDistributionPoints>,
+    ) -> Self {
         Self {
             issuer,
             subject,
             path_len_constraint,
+            cdp,
         }
     }
 }
@@ -269,6 +276,13 @@ impl BuilderProfile for SubCaProfile {
 
         let ku = KeyUsage(KeyUsages::KeyCertSign | KeyUsages::CRLSign);
         extensions.push((true, &ku).to_extension(subject, &extensions)?);
+
+        // Added here and not through `CertificateBuilder::add_extension`, which
+        // would put it first. It has been last since v0.1.0.
+        if let Some(cdp) = &self.cdp {
+            // Non-critical (RFC 5280 §4.2.1.13).
+            extensions.push((false, cdp).to_extension(subject, &extensions)?);
+        }
 
         Ok(extensions)
     }
@@ -512,18 +526,13 @@ pub fn sign_intermediate_csr<H: Hsm>(
     let validity = Validity::from_now(Duration::from_secs(u64::from(validity_days) * 86400))
         .map_err(|e| CaError::Der(e.to_string()))?;
 
-    let mut builder = CertificateBuilder::new(
-        SubCaProfile::new(issuer, csr.info.subject.clone(), path_len),
+    let cdp = cdp_url.map(build_cdp).transpose()?;
+    let builder = CertificateBuilder::new(
+        SubCaProfile::new(issuer, csr.info.subject.clone(), path_len, cdp),
         serial,
         validity,
         csr.info.public_key.clone(),
     )?;
-
-    if let Some(url) = cdp_url {
-        let cdp = build_cdp(url)?;
-        // CRL Distribution Points is non-critical (RFC 5280 §4.2.1.13).
-        builder.add_extension((false, &cdp))?;
-    }
 
     Ok(builder.build::<_, DerSignature>(signer)?)
 }

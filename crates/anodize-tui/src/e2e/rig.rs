@@ -35,6 +35,20 @@ fn hsm_lock() -> MutexGuard<'static, ()> {
     LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+fn token_store() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/test-softhsm/anodize-tui")
+}
+
+/// Put every fixture token into the store as its release left it.
+fn restore_fixture_tokens() {
+    for name in fixture_names() {
+        copy_dir(
+            &fixture_dir(&name).join("softhsm"),
+            &token_store().join("tokens"),
+        );
+    }
+}
+
 /// Point SoftHSM2 at this crate's token store, once per process. Tests share
 /// the store and are kept apart by token label.
 fn softhsm() -> Option<()> {
@@ -44,13 +58,9 @@ fn softhsm() -> Option<()> {
             if anodize_testkit::softhsm::module().is_none() {
                 return false;
             }
-            let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../../target/test-softhsm/anodize-tui");
-            anodize_testkit::softhsm::fresh_store(&dir);
-            // SoftHSM2 reads the store once, so fixture tokens go in up front.
-            for name in fixture_names() {
-                copy_dir(&fixture_dir(&name).join("softhsm"), &dir.join("tokens"));
-            }
+            anodize_testkit::softhsm::fresh_store(&token_store());
+            // SoftHSM2 looks for tokens only once, so they go in up front.
+            restore_fixture_tokens();
             true
         })
         .then_some(())
@@ -126,6 +136,8 @@ impl Rig {
     pub fn from_fixture(name: &str) -> Option<(Self, Vec<Card>)> {
         let hsm = hsm_lock();
         softhsm()?;
+        // An earlier test may have re-keyed it.
+        restore_fixture_tokens();
         let dir = fixture_dir(name);
         let profile = std::fs::read_to_string(dir.join("shuttle/profile.toml")).unwrap();
         let rig = Self::with_profile(hsm, next_seq(), format!("fixture-{name}"), &profile);
