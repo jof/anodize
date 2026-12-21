@@ -93,9 +93,9 @@ The factory function `create_backend(kind: HsmBackendKind)` instantiates the app
 
 Two binaries ship on the ISO:
 
-- **`anodize-ceremony`** (`src/main.rs`): ratatui TUI implementing the full 10-state ceremony state machine — `ClockCheck → WaitUsb → ProfileLoaded → EnterPin → WaitDisc → KeyAction → WritingIntent → CertPreview → BurningDisc → DiscDone → Done`. The disc-before-USB invariant is enforced structurally: the USB write step is only reachable from the `DiscDone` state.
+- **`anodize-ceremony`** (`src/main.rs`): ratatui TUI. Setup (clock, shuttle, HSM, disc) runs once; then each operation is a straight-line script in `src/ceremony/scripts/` against the `Operator`, `Vault` and `Archive` traits. A record can only be committed with the token returned by the intent commit, and artifacts can only be exported with the token returned by the record commit, so write-ahead and disc-before-USB are enforced by types. See `docs/ceremony-scripts.md`.
 
-- **`anodize-sentinel`** (`src/sentinel.rs`): terminal gatekeeper. Acquires an exclusive `flock` on `/run/anodize/ceremony.lock` before exec-ing the ceremony binary. Prevents concurrent ceremony runs across multiple TTYs. Offers power-off via `reboot(2)` with `CAP_SYS_BOOT`.
+- **`anodize-sentinel`** (`src/sentinel.rs`): terminal gatekeeper. Acquires an exclusive `flock` on its lock file (`/tmp/anodize-ceremony.lock` unless `--lock-file` says otherwise) before exec-ing the ceremony binary. Prevents concurrent ceremony runs across multiple TTYs. Offers power-off via `reboot(2)` with `CAP_SYS_BOOT`.
 
 **Write-ahead log (WAL)**: before any HSM key operation, an intent session is committed to disc (`cert.root.intent` AUDIT.LOG entry anchored to SHA-256(profile.toml)). The HSM only signs after that disc commit succeeds. A half-burned session is detectable on resume; the ceremony must refuse to burn a second session to the same disc position.
 
@@ -107,7 +107,7 @@ Two binaries ship on the ISO:
 
 ### Security invariants to preserve
 
-- **Disc before USB**: no cert or CRL may be written to USB until the write-once optical disc commit succeeds. Enforce structurally in the TUI state machine — `DiscDone` is the only predecessor state to the USB write step.
+- **Disc before USB**: no cert or CRL may be written to USB until the write-once optical disc commit succeeds. Enforced by the commit tokens in `ceremony/io.rs`.
 - **Write-ahead log**: intent committed to disc before HSM key operation. A half-burned session is detectable on resume; the TUI must refuse to burn again at the same disc position.
 - **Audit log genesis**: `prev_hash[0]` must be SHA-256(profile.toml bytes) — established as a WAL prerequisite before any key operation. Do not allow a configurable or zero genesis hash.
 - **CSR policy**: verify the CSR signature before parsing any fields. Only copy a fixed extension allowlist (BasicConstraints, KeyUsage, SKID, AKID, CDP). Reject all others.
@@ -117,7 +117,7 @@ Two binaries ship on the ISO:
 
 ### QEMU dev loop
 
-All TUI feature testing happens through QEMU + the cdemu dev ISO. `cargo test` covers library crate logic. There is no standalone CLI for ad-hoc HSM operations.
+`make test` drives whole ceremonies through the real `App` in process, with an emulated drive and SoftHSM2 or simulated YubiHSMs. Start there; `docs/testing.md` explains the rig. QEMU + the cdemu dev ISO covers what that cannot: the kernel's SG_IO path, the ISO and its services.
 
 The cdemu dev ISO exercises the real SG_IO MMC disc write path (mmc.rs + sgdev.rs) via cdemu SCSI generic passthrough — the same code path used in production, unlike any USB-based substitute.
 
@@ -286,6 +286,10 @@ Key prerequisite: `nix/dev-iso.nix` `cdemu-load-bdr` service must detect and
 load existing BD-R images (not always create blank).
 
 See `docs/ceremony-multisession-test.md` for full methodology.
+
+### Compatibility
+
+Discs, HSMs, paper shares and certificates from every release must keep working. `docs/compatibility.md` lists the formats and the tests that hold them. Never regenerate a fixture in `crates/anodize-tui/tests/fixtures/` to make a test pass.
 
 ### Tests as you go
 

@@ -17,6 +17,9 @@ the disc, the HSM token, the shuttle, and the custodians' shares. The tests in
 | `shuttle/` | Files on the USB stick |
 | `shares.txt` | One share per line, for Alice, Bob and Carol (2 of 3) |
 
+To run without a drive, both releases got the emulated drive, other paths for
+`/dev` and `/sys`, and shorter waits. Their ceremony and format code is unchanged.
+
 These are throwaway CAs. Publishing their keys and shares is harmless.
 
 **Never regenerate a fixture to make a test pass.** The point is that the bytes

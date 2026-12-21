@@ -41,7 +41,7 @@ Anodize is an offline root-CA ceremony tool written in Rust. It runs air-gapped 
 ### Design & architecture
 - **[Architecture](architecture.md)** — crate structure, HSM traits, actor pattern, X.509 signing bridge, crate rationale
 - **[Ceremony Pipeline](ceremony-pipeline.md)** — setup phases, operation lifecycle, state machine, crash recovery
-- **[Ceremonies as Scripts](ceremony-scripts.md)** — experimental script engine: one straight-line function per operation, how to review one, ordering enforced by typestate
+- **[Ceremonies as Scripts](ceremony-scripts.md)** — one straight-line function per operation, how to review one, ordering enforced by typestate
 - **[Optical Disc Archive](optical-disc.md)** — multi-session SAO format, ISO 9660, SG_IO MMC, WAL pattern
 - **[SSS & PIN Management](sss-pin-management.md)** — Shamir splitting, wordlist encoding, share commitments, PIN rotation
 - **[HSM Fleet & Key Backup](hsm-fleet.md)** — multi-device fleet, inventory, wrap-export/import, PIN propagation
@@ -54,6 +54,8 @@ Anodize is an offline root-CA ceremony tool written in Rust. It runs air-gapped 
 - **[Disc Validation](ceremony-validate.md)** — offline and HSM-cross-check validation procedures
 
 ### Testing
+- **[Testing](testing.md)** — the in-process rig, the emulated drive and HSMs, and which test to add
+- **[Compatibility Contract](compatibility.md)** — formats that existing discs, HSMs, shares and certificates depend on
 - **[E2E Test Plan](e2e-test-plan.md)** — full 8-phase ceremony lifecycle test plan
 - **[Multi-Session Test](ceremony-multisession-test.md)** — InitRoot → reboot → SignCsr cross-session validation
 

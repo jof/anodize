@@ -23,10 +23,10 @@ wildcards = "allow"  # intra-workspace path deps have no version by design
 
 [advisories]
 ignore = [
-    # Marvin Attack: RSA timing side-channel in the `rsa` crate (transitive
-    # through yubihsm). No patch available. Risk is acceptable: the ceremony
-    # runs air-gapped; the rsa crate is used only for RSA key-format handling
-    # inside yubihsm, not for any network-facing RSA operations.
+    # Marvin attack: a timing side channel in RSA private-key decryption. We
+    # only verify RSA signatures on CSRs, so it does not apply. Fixed in rsa
+    # 0.10.0, but the pinned yubihsm revision asks for a feature that release
+    # no longer has. Remove this once yubihsm accepts rsa 0.10.0.
     "RUSTSEC-2023-0071",
 ]
 

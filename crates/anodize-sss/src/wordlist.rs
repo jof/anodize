@@ -237,4 +237,16 @@ mod tests {
             }
         }
     }
+
+    /// Shares are on paper, in safes. A changed or moved word makes them
+    /// unreadable, so this list is final.
+    #[test]
+    fn wordlist_is_frozen() {
+        use sha2::Digest;
+        let digest = sha2::Sha256::digest(WORDLIST.join("\n"));
+        assert_eq!(
+            hex::encode(digest),
+            "bea4ce7f99562b7670a49ce881c078f41e416d24d50d1692a1ac7f2e2c9a5974"
+        );
+    }
 }

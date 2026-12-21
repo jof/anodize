@@ -150,24 +150,8 @@ types — they are an implementation detail of the channel-backed adapters.
 any overlay component (e.g. the SSS `ShareInput`), and exposes `spawn_*`
 constructors the `App` calls when an operation is selected.
 
-## Porting status
-
-| # | Operation | New engine | Notes |
-|---|---|---|---|
-| 4 | IssueCrl | ✅ ported | first ceremony on the new path |
-| 3 | RevokeCert | ✅ ported | generic `Env<P>`, multi-event records, free-text input |
-| 2 | SignCsr | ✅ ported | profile select + post-sign fingerprint gate |
-| 1 | InitRoot | ⏳ legacy | needs genesis/bootstrap + custodian-setup + share-reveal primitives |
-| 5 | RekeyShares | ⏳ legacy | dual quorum + share reveal |
-| 6 | MigrateDisc | ⏳ legacy | disc copy, no HSM signing |
-| 7 | KeyBackup | ⏳ legacy | HSM device pairing |
-| 8 | ValidateDisc | ⏳ legacy | read-only verification |
-
-Ported operations are routed in `app.rs` (`Action::SelectOperation`); the rest
-still fall through to the legacy `do_select_operation` path.
-
 ## Related documents
 
-- **[Ceremony Pipeline](ceremony-pipeline.md)** — the legacy state machine this engine replaces
+- **[Ceremony Pipeline](ceremony-pipeline.md)** — setup and the operation lifecycle around a script
 - **[Security](security.md)** — invariants and threat model
 - **[Architecture](architecture.md)** — crate structure and HSM traits

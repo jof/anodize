@@ -7,6 +7,46 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ---
 
+## [Unreleased]
+
+### Compatibility
+
+- CAs created with v0.1.0 work again. Their discs were refused, and all but the
+  first session on them could not be read.
+- CRL dates are UTCTime, as RFC 5280 requires. Earlier releases wrote
+  GeneralizedTime.
+- `docs/compatibility.md` lists the formats that must not change, and the tests
+  that hold them.
+
+### Fixed
+
+- InitRoot could pick an HSM that was already in use instead of a fresh one.
+- Re-key always failed on a CA with an HSM in its fleet.
+- A revoked serial with an odd number of digits was silently left out of CRLs,
+  and `keyCompromise` was recorded as "unspecified".
+- Disc Sync refused every current disc.
+- After a failed verification, retrying could pass without checking enough, or
+  never pass after a migration.
+- After an interrupted burn, the next session could be hidden, and reading the
+  disc could run out of memory.
+- The disc writer crashed at about 41 files or 48 sessions, after the HSM had
+  already signed.
+- Audit records were not checked to follow one another, and
+  `anodize-validate` skipped its audit checks on current discs.
+- A key pressed twice could answer the next prompt.
+
+### Security
+
+- Updated crates with published vulnerabilities, among them timing leaks in the
+  elliptic-curve arithmetic (RUSTSEC-2026-0385, -0387, -0662).
+
+### Testing
+
+- Whole ceremonies now run in process, on an emulated write-once drive, with
+  SoftHSM2 or simulated YubiHSMs. See `docs/testing.md`.
+
+---
+
 ## [0.0.1] — 2026-04-26
 
 Initial proof-of-concept release. All core subsystems are implemented and
