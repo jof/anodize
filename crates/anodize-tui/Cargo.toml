@@ -55,4 +55,5 @@ time.workspace = true
 spki.workspace = true
 
 [dev-dependencies]
+anodize-testkit = { path = "../anodize-testkit" }
 p256.workspace = true

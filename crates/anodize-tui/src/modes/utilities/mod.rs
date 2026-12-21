@@ -163,10 +163,7 @@ impl UtilitiesMode {
         let mut lines = Vec::new();
 
         // Try staging log first, then USB log
-        let candidates = [
-            std::path::PathBuf::from("/run/anodize/staging/audit.log"),
-            app.shuttle_mount.join("audit.log"),
-        ];
+        let candidates = [app.host.staging_log(), app.shuttle_mount.join("audit.log")];
         let log_path = candidates.iter().find(|p| p.exists());
 
         // Collect AUDIT.LOG content from disc sessions (prior_sessions)

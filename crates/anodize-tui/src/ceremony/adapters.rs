@@ -507,6 +507,7 @@ pub struct DiscArchive<'a> {
     prior_sessions: Vec<SessionEntry>,
     shuttle_mount: PathBuf,
     staging: PathBuf,
+    mount_table: PathBuf,
     profile_bytes: Vec<u8>,
     timestamp: SystemTime,
     sessions_remaining: Option<u16>,
@@ -522,6 +523,7 @@ impl<'a> DiscArchive<'a> {
         prior_sessions: Vec<SessionEntry>,
         shuttle_mount: PathBuf,
         staging: PathBuf,
+        mount_table: PathBuf,
         profile_bytes: Vec<u8>,
         timestamp: SystemTime,
         sessions_remaining: Option<u16>,
@@ -533,6 +535,7 @@ impl<'a> DiscArchive<'a> {
             prior_sessions,
             shuttle_mount,
             staging,
+            mount_table,
             profile_bytes,
             timestamp,
             sessions_remaining,
@@ -846,7 +849,7 @@ impl Archive for DiscArchive<'_> {
         files: &[(&str, &[u8])],
     ) -> Result<(), Abort> {
         self.bridge.log("Exporting artifacts to shuttle…");
-        media::verify_shuttle_mount(&self.shuttle_mount)
+        media::verify_shuttle_mount(&self.shuttle_mount, &self.mount_table)
             .map_err(|e| Abort::new(format!("Shuttle USB not available: {e:#}")))?;
         for (name, bytes) in files {
             let path = unique_shuttle_path(&self.shuttle_mount, name);
@@ -865,7 +868,7 @@ impl Archive for DiscArchive<'_> {
     }
 
     fn write_shuttle_direct(&mut self, files: &[(&str, &[u8])]) -> Result<Vec<String>, Abort> {
-        media::verify_shuttle_mount(&self.shuttle_mount)
+        media::verify_shuttle_mount(&self.shuttle_mount, &self.mount_table)
             .map_err(|e| Abort::new(format!("Shuttle USB not available: {e:#}")))?;
         let mut actual_names = Vec::with_capacity(files.len());
         for (name, bytes) in files {

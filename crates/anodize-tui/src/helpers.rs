@@ -537,7 +537,7 @@ pub fn configure_softhsm_from_shuttle(shuttle_mount: &std::path::Path) -> anyhow
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::media::iso9660::IsoFile;
 
@@ -656,7 +656,7 @@ mod tests {
     // ── Certificate preview tests ────────────────────────────────────────────
 
     /// Build a minimal P-256/SHA-256 CSR DER for testing.
-    fn build_test_csr_der(subject_str: &str) -> Vec<u8> {
+    pub(crate) fn build_test_csr_der(subject_str: &str) -> Vec<u8> {
         use der::Encode;
         use p256::ecdsa::{DerSignature, SigningKey};
         use p256::pkcs8::EncodePublicKey;

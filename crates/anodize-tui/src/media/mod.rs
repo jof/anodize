@@ -8,7 +8,11 @@
 
 pub mod iso9660;
 pub mod mmc;
+pub mod pace;
 pub mod sgdev;
+
+#[cfg(test)]
+pub mod emu;
 
 #[allow(unused_imports)]
 pub use iso9660::{IsoFile, SessionEntry};
@@ -83,7 +87,7 @@ pub fn usb_scan_diagnostics() -> String {
 /// Verify that `mountpoint` is an active, readable mount.
 ///
 /// Checks two conditions:
-/// 1. The mountpoint appears in `/proc/mounts`.
+/// 1. The mountpoint appears in `mount_table` (`/proc/mounts` in production).
 /// 2. `profile.toml` is readable on the mounted filesystem.
 ///
 /// Condition 2 catches "zombie mounts": when a USB device is physically
@@ -92,13 +96,17 @@ pub fn usb_scan_diagnostics() -> String {
 /// though the mount entry persists.  Hardware testing (NixOS 25.11,
 /// kernel 6.x, vfat) confirmed this behaviour.
 #[allow(dead_code)]
-pub fn verify_shuttle_mount(mountpoint: &Path) -> Result<()> {
+pub fn verify_shuttle_mount(mountpoint: &Path, mount_table: &Path) -> Result<()> {
     if !mountpoint.exists() {
         anyhow::bail!("shuttle mountpoint {} does not exist", mountpoint.display());
     }
 
-    let mounts = std::fs::read_to_string("/proc/mounts")
-        .context("cannot read /proc/mounts to verify shuttle mount")?;
+    let mounts = std::fs::read_to_string(mount_table).with_context(|| {
+        format!(
+            "cannot read {} to verify shuttle mount",
+            mount_table.display()
+        )
+    })?;
 
     let target = mountpoint
         .canonicalize()
@@ -159,18 +167,19 @@ pub fn write_and_sync(path: &Path, data: &[u8]) -> Result<()> {
 
 // ── Optical disc discovery ────────────────────────────────────────────────────
 
-/// Scan /sys/block/sr* for optical drives and return their /dev paths.
+/// Scan `sys_block` (`/sys/block`) for `sr*` optical drives and return their
+/// device nodes under `dev` (`/dev`).
 #[allow(dead_code)]
-pub fn scan_optical_drives() -> Vec<PathBuf> {
+pub fn scan_optical_drives(sys_block: &Path, dev: &Path) -> Vec<PathBuf> {
     let mut result = Vec::new();
-    let Ok(entries) = std::fs::read_dir("/sys/block") else {
+    let Ok(entries) = std::fs::read_dir(sys_block) else {
         return result;
     };
     for entry in entries.flatten() {
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
         if name_str.starts_with("sr") {
-            result.push(PathBuf::from(format!("/dev/{}", name_str)));
+            result.push(dev.join(name_str.as_ref()));
         }
     }
     result
@@ -574,7 +583,7 @@ fn write_session_inner(
                     progress,
                     "SYNCHRONIZE CACHE — USB transport error, waiting for drive recovery…",
                 );
-                std::thread::sleep(std::time::Duration::from_secs(5));
+                pace::sleep(std::time::Duration::from_secs(5));
                 step(
                     progress,
                     "SYNCHRONIZE CACHE — polling drive readiness (this may take a minute)…",
@@ -697,7 +706,7 @@ fn verify_burn_core(
             "Post-burn verification — settling {settle_secs} s before reopen (attempt {})…",
             attempt + 1
         ));
-        std::thread::sleep(std::time::Duration::from_secs(settle_secs));
+        pace::sleep(std::time::Duration::from_secs(settle_secs));
 
         step(&format!(
             "Reopening {} and polling drive readiness…",
@@ -772,7 +781,10 @@ mod tests {
 
     #[test]
     fn verify_shuttle_mount_rejects_nonexistent_path() {
-        let result = verify_shuttle_mount(Path::new("/tmp/anodize-no-such-dir-42"));
+        let result = verify_shuttle_mount(
+            Path::new("/tmp/anodize-no-such-dir-42"),
+            Path::new("/proc/mounts"),
+        );
         assert!(result.is_err());
         let msg = format!("{:#}", result.unwrap_err());
         assert!(
@@ -785,7 +797,7 @@ mod tests {
     fn verify_shuttle_mount_rejects_plain_directory() {
         let dir = std::env::temp_dir().join("anodize-test-verify-mount");
         let _ = std::fs::create_dir_all(&dir);
-        let result = verify_shuttle_mount(&dir);
+        let result = verify_shuttle_mount(&dir, Path::new("/proc/mounts"));
         let _ = std::fs::remove_dir_all(&dir);
         // On macOS: /proc/mounts doesn't exist → Err("cannot read /proc/mounts")
         // On Linux: dir exists but is not a mount → Err("not an active mount")

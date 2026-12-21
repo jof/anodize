@@ -57,11 +57,25 @@ pub const CDS_DISC_OK: i32 = 4;
 
 /// An open SCSI device handle (`/dev/sr*`).
 pub struct SgDev {
-    file: std::fs::File,
+    dev: Transport,
+}
+
+/// How commands reach the drive. Production builds have exactly one way.
+enum Transport {
+    SgIo(std::fs::File),
+    #[cfg(test)]
+    Emulated(super::emu::Drive),
 }
 
 impl SgDev {
     pub fn open(dev: &Path) -> Result<Self> {
+        #[cfg(test)]
+        if let Some(drive) = super::emu::lookup(dev) {
+            return Ok(Self {
+                dev: Transport::Emulated(drive),
+            });
+        }
+
         // O_NONBLOCK is required: without it, opening a blank write-once disc (e.g. BD-R via
         // cdemu) triggers a blocking readiness probe in the kernel sr driver that returns EROFS.
         // O_RDWR is required for write-direction SG_IO (WRITE(10), MODE SELECT, etc.).
@@ -71,12 +85,20 @@ impl SgDev {
             .custom_flags(nix::libc::O_NONBLOCK)
             .open(dev)
             .with_context(|| format!("open optical device {}", dev.display()))?;
-        Ok(Self { file })
+        Ok(Self {
+            dev: Transport::SgIo(file),
+        })
     }
 
     /// CDROM_DRIVE_STATUS ioctl.  Returns one of the CDS_* constants.
     pub fn drive_status(&self) -> Result<i32> {
-        let fd = self.file.as_raw_fd();
+        #[allow(clippy::infallible_destructuring_match)] // `Emulated` exists only in tests
+        let file = match &self.dev {
+            Transport::SgIo(file) => file,
+            #[cfg(test)]
+            Transport::Emulated(d) => return Ok(d.status()),
+        };
+        let fd = file.as_raw_fd();
         let s = unsafe { cdrom_drive_status_raw(fd) }.context("CDROM_DRIVE_STATUS ioctl")?;
         Ok(s)
     }
@@ -84,6 +106,10 @@ impl SgDev {
     /// Send a CDB that reads data from the device into `buf`.
     /// Returns the number of bytes actually transferred.
     pub fn cdb_in(&self, cdb: &[u8], buf: &mut [u8], timeout_ms: u32) -> Result<usize> {
+        #[cfg(test)]
+        if let Transport::Emulated(d) = &self.dev {
+            return d.command(cdb, super::emu::Xfer::In(buf));
+        }
         self.send(
             cdb,
             SG_DXFER_FROM_DEV,
@@ -95,6 +121,10 @@ impl SgDev {
 
     /// Send a CDB that writes `data` to the device.
     pub fn cdb_out(&self, cdb: &[u8], data: &[u8], timeout_ms: u32) -> Result<()> {
+        #[cfg(test)]
+        if let Transport::Emulated(d) = &self.dev {
+            return d.command(cdb, super::emu::Xfer::Out(data)).map(drop);
+        }
         self.send(
             cdb,
             SG_DXFER_TO_DEV,
@@ -107,6 +137,10 @@ impl SgDev {
 
     /// Send a CDB with no data phase.
     pub fn cdb_none(&self, cdb: &[u8], timeout_ms: u32) -> Result<()> {
+        #[cfg(test)]
+        if let Transport::Emulated(d) = &self.dev {
+            return d.command(cdb, super::emu::Xfer::None).map(drop);
+        }
         self.send(cdb, SG_DXFER_NONE, std::ptr::null_mut(), 0, timeout_ms)?;
         Ok(())
     }
@@ -120,6 +154,12 @@ impl SgDev {
         timeout_ms: u32,
     ) -> Result<usize> {
         assert!(cdb.len() <= 16, "CDB too long");
+        #[allow(clippy::infallible_destructuring_match)] // `Emulated` exists only in tests
+        let file = match &self.dev {
+            Transport::SgIo(file) => file,
+            #[cfg(test)]
+            Transport::Emulated(_) => unreachable!("emulated commands are dispatched earlier"),
+        };
 
         let mut cdb_buf = [0u8; 16];
         cdb_buf[..cdb.len()].copy_from_slice(cdb);
@@ -151,7 +191,7 @@ impl SgDev {
             info: 0,
         };
 
-        let fd = self.file.as_raw_fd();
+        let fd = file.as_raw_fd();
         unsafe { sg_io(fd, &mut hdr) }.context("SG_IO ioctl")?;
 
         if hdr.status != 0 {

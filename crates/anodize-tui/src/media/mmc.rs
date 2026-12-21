@@ -140,7 +140,7 @@ pub fn wait_drive_ready(dev: &SgDev, timeout: std::time::Duration) -> Result<()>
         match test_unit_ready(dev) {
             Ok(()) => return Ok(()),
             Err(e) => {
-                if start.elapsed() >= timeout {
+                if start.elapsed() >= super::pace::scaled(timeout) {
                     return Err(e).context(format!(
                         "drive not ready after {:.0}s",
                         timeout.as_secs_f64()
@@ -151,7 +151,7 @@ pub fn wait_drive_ready(dev: &SgDev, timeout: std::time::Duration) -> Result<()>
                     delay_ms = delay.as_millis(),
                     "drive not ready, retrying…"
                 );
-                std::thread::sleep(delay);
+                super::pace::sleep(delay);
                 delay = (delay * 2).min(std::time::Duration::from_secs(5));
             }
         }

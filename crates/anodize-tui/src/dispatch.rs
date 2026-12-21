@@ -89,8 +89,9 @@ impl App {
         let (tx, rx) = mpsc::channel();
         self.disc.disc_scan_rx = Some(rx);
         self.set_status("Scanning optical drive…");
+        let host = self.host.clone();
         std::thread::spawn(move || {
-            let drives = media::scan_optical_drives();
+            let drives = media::scan_optical_drives(&host.sys_block, &host.dev);
             let scans: Vec<_> = drives
                 .iter()
                 .map(|dev| (dev.clone(), media::scan_disc(dev)))

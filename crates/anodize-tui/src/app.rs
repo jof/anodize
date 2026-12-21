@@ -19,6 +19,7 @@ use crate::components::status_bar::StatusBar;
 use crate::components::Component;
 use crate::disc::DiscContext;
 use crate::hardware::HardwareManager;
+use crate::host::HostEnv;
 use crate::modes;
 use crate::modes::ceremony::CeremonyMode;
 use crate::modes::ceremony::CeremonyPhase;
@@ -48,6 +49,7 @@ pub struct App {
 
     // CLI flags
     pub shuttle_mount: PathBuf,
+    pub host: HostEnv,
 
     // Clock
     pub confirmed_time: Option<SystemTime>,
@@ -72,7 +74,7 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(shuttle_mount: PathBuf) -> Self {
+    pub fn new(shuttle_mount: PathBuf, host: HostEnv) -> Self {
         Self {
             running: true,
             mode: Mode::Setup,
@@ -90,6 +92,7 @@ impl App {
 
             setup_complete: false,
             shuttle_mount,
+            host,
 
             confirmed_time: None,
             profile: None,
@@ -561,8 +564,8 @@ impl App {
         use anodize_config::state::SssMetadata;
 
         let dir_name = crate::media::session_dir_name(std::time::SystemTime::now());
-        let source_archive = std::fs::read("/etc/anodize/source.tar.gz").ok();
-        let build_info = std::fs::read_to_string("/etc/anodize/build-info.txt").ok();
+        let source_archive = std::fs::read(self.host.provenance.join("source.tar.gz")).ok();
+        let build_info = std::fs::read_to_string(self.host.provenance.join("build-info.txt")).ok();
 
         let env = Env {
             sss: SssMetadata {
@@ -679,7 +682,7 @@ impl App {
         findings.extend(validate_session_continuity(&snapshots));
 
         // Audit chain check.
-        let staging_log = std::path::PathBuf::from("/run/anodize/staging/audit.log");
+        let staging_log = self.host.staging_log();
         if staging_log.exists() {
             match anodize_audit::verify_log(&staging_log) {
                 Ok(_count) => {
@@ -767,7 +770,8 @@ impl App {
             dev: self.disc.optical_dev.clone(),
             prior_sessions: self.disc.prior_sessions.clone(),
             shuttle_mount: self.shuttle_mount.clone(),
-            staging: PathBuf::from("/run/anodize/staging"),
+            staging: self.host.staging.clone(),
+            mount_table: self.host.mount_table.clone(),
             profile_bytes: self.profile_toml_bytes.clone().unwrap_or_default(),
             timestamp: SystemTime::now(),
             sessions_remaining: self.disc.sessions_remaining,

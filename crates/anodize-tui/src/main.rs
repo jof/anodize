@@ -14,6 +14,7 @@ mod dispatch;
 mod event;
 mod hardware;
 mod helpers;
+mod host;
 mod media;
 mod modes;
 mod theme;
@@ -65,7 +66,7 @@ fn main() -> Result<()> {
     tui.enter()?;
 
     // Application state
-    let mut app = app::App::new(cli.shuttle_mount);
+    let mut app = app::App::new(cli.shuttle_mount, host::HostEnv::system());
 
     // Event handler: 100ms tick rate drives background polling
     let events = event::EventHandler::new(Duration::from_millis(100));
