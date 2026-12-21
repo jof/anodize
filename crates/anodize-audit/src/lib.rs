@@ -1,6 +1,6 @@
 use std::{
     fs::{self, OpenOptions},
-    io::{BufRead, BufReader, Write},
+    io::Write,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -31,6 +31,12 @@ pub enum AuditError {
     Json { seq: u64, source: serde_json::Error },
     #[error("hash chain broken at record {seq}: expected {expected}, got {actual}")]
     ChainBroken {
+        seq: u64,
+        expected: String,
+        actual: String,
+    },
+    #[error("record {seq} does not follow the previous record: expected prev_hash {expected}, got {actual}")]
+    LinkBroken {
         seq: u64,
         expected: String,
         actual: String,
@@ -143,6 +149,96 @@ fn is_leap(year: u32) -> bool {
     year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400))
 }
 
+/// Checks records in order: sequence numbers, each record's own hash, and the
+/// link from each record to the one before it. Every reader of an audit log
+/// goes through this, so none can check less than another.
+///
+/// The first record's `prev_hash` is the genesis hash. The log alone cannot say
+/// whether it is the right one; callers compare [`ChainVerifier::genesis`].
+#[derive(Debug, Default)]
+pub struct ChainVerifier {
+    genesis: Option<String>,
+    last_hash: Option<String>,
+    next_seq: u64,
+}
+
+impl ChainVerifier {
+    /// Check the next record.
+    pub fn check(&mut self, record: &Record) -> Result<(), AuditError> {
+        if record.seq != self.next_seq {
+            return Err(AuditError::SeqMismatch {
+                expected: self.next_seq,
+                actual: record.seq,
+            });
+        }
+        let expected = compute_entry_hash(
+            record.seq,
+            &record.timestamp,
+            &record.event,
+            &record.op_data,
+            &record.prev_hash,
+        );
+        if expected != record.entry_hash {
+            return Err(AuditError::ChainBroken {
+                seq: record.seq,
+                expected,
+                actual: record.entry_hash.clone(),
+            });
+        }
+        match &self.last_hash {
+            None => self.genesis = Some(record.prev_hash.clone()),
+            Some(prev) if *prev != record.prev_hash => {
+                return Err(AuditError::LinkBroken {
+                    seq: record.seq,
+                    expected: prev.clone(),
+                    actual: record.prev_hash.clone(),
+                });
+            }
+            Some(_) => {}
+        }
+        self.last_hash = Some(record.entry_hash.clone());
+        self.next_seq += 1;
+        Ok(())
+    }
+
+    /// Parse and check the next line. Blank lines are skipped.
+    fn check_line(&mut self, line: &[u8]) -> Result<(), AuditError> {
+        if line.trim_ascii().is_empty() {
+            return Ok(());
+        }
+        let record = serde_json::from_slice(line).map_err(|source| AuditError::Json {
+            seq: self.next_seq,
+            source,
+        })?;
+        self.check(&record)
+    }
+
+    fn check_bytes(data: &[u8]) -> Result<Self, AuditError> {
+        let mut v = Self::default();
+        data.split(|&b| b == b'\n')
+            .try_for_each(|line| v.check_line(line))?;
+        Ok(v)
+    }
+
+    fn check_file(path: &Path) -> Result<Self, AuditError> {
+        let data = fs::read(path).map_err(|source| AuditError::Io {
+            path: path.to_owned(),
+            source,
+        })?;
+        Self::check_bytes(&data)
+    }
+
+    /// Number of records checked so far.
+    pub fn count(&self) -> u64 {
+        self.next_seq
+    }
+
+    /// `prev_hash` of the first record, once one has been checked.
+    pub fn genesis(&self) -> Option<&str> {
+        self.genesis.as_deref()
+    }
+}
+
 #[derive(Debug)]
 pub struct AuditLog {
     path: PathBuf,
@@ -151,7 +247,8 @@ pub struct AuditLog {
 }
 
 impl AuditLog {
-    /// Create a new audit log. `genesis_hash` is SHA-256(root_cert_DER).
+    /// Create a new audit log. `genesis` is SHA-256(profile.toml),
+    /// see [`genesis_hash`].
     pub fn create(path: &Path, genesis: &[u8; 32]) -> Result<Self, AuditError> {
         fs::File::create(path).map_err(|e| AuditError::Io {
             path: path.to_owned(),
@@ -166,61 +263,11 @@ impl AuditLog {
 
     /// Open an existing audit log, verify the full hash chain, and return it ready to append.
     pub fn open(path: &Path) -> Result<Self, AuditError> {
-        let file = fs::File::open(path).map_err(|e| AuditError::Io {
+        let chain = ChainVerifier::check_file(path)?;
+        let next_seq = chain.count();
+        let last_hash = chain.last_hash.ok_or_else(|| AuditError::EmptyLog {
             path: path.to_owned(),
-            source: e,
         })?;
-        let reader = BufReader::new(file);
-
-        let mut last_hash = String::new();
-        let mut next_seq = 0u64;
-
-        for (line_idx, line) in reader.lines().enumerate() {
-            let line = line.map_err(|e| AuditError::Io {
-                path: path.to_owned(),
-                source: e,
-            })?;
-            if line.trim().is_empty() {
-                continue;
-            }
-
-            let record: Record = serde_json::from_str(&line).map_err(|e| AuditError::Json {
-                seq: line_idx as u64,
-                source: e,
-            })?;
-
-            if record.seq != next_seq {
-                return Err(AuditError::SeqMismatch {
-                    expected: next_seq,
-                    actual: record.seq,
-                });
-            }
-
-            let expected_hash = compute_entry_hash(
-                record.seq,
-                &record.timestamp,
-                &record.event,
-                &record.op_data,
-                &record.prev_hash,
-            );
-            if expected_hash != record.entry_hash {
-                return Err(AuditError::ChainBroken {
-                    seq: record.seq,
-                    expected: expected_hash,
-                    actual: record.entry_hash.clone(),
-                });
-            }
-
-            last_hash = record.entry_hash;
-            next_seq += 1;
-        }
-
-        if next_seq == 0 {
-            return Err(AuditError::EmptyLog {
-                path: path.to_owned(),
-            });
-        }
-
         Ok(Self {
             path: path.to_owned(),
             last_hash,
@@ -271,99 +318,15 @@ impl AuditLog {
     }
 }
 
-/// Walk a JSONL audit log held in memory, verify every entry hash and chain
-/// linkage, and return the record count.
+/// Verify an audit log held in memory (see [`ChainVerifier`]) and return the
+/// record count.
 pub fn verify_log_bytes(data: &[u8]) -> Result<u64, AuditError> {
-    let mut count = 0u64;
-
-    for line in data.split(|&b| b == b'\n') {
-        if line.is_empty() {
-            continue;
-        }
-
-        let record: Record = serde_json::from_slice(line).map_err(|e| AuditError::Json {
-            seq: count,
-            source: e,
-        })?;
-
-        if record.seq != count {
-            return Err(AuditError::SeqMismatch {
-                expected: count,
-                actual: record.seq,
-            });
-        }
-
-        let expected_hash = compute_entry_hash(
-            record.seq,
-            &record.timestamp,
-            &record.event,
-            &record.op_data,
-            &record.prev_hash,
-        );
-        if expected_hash != record.entry_hash {
-            return Err(AuditError::ChainBroken {
-                seq: record.seq,
-                expected: expected_hash,
-                actual: record.entry_hash,
-            });
-        }
-
-        count += 1;
-    }
-
-    Ok(count)
+    Ok(ChainVerifier::check_bytes(data)?.count())
 }
 
-/// Walk the JSONL log, verify every entry hash and chain linkage, return the record count.
+/// Verify an audit log file (see [`ChainVerifier`]) and return the record count.
 pub fn verify_log(path: &Path) -> Result<u64, AuditError> {
-    let file = fs::File::open(path).map_err(|e| AuditError::Io {
-        path: path.to_owned(),
-        source: e,
-    })?;
-    let reader = BufReader::new(file);
-
-    let mut count = 0u64;
-
-    for line in reader.lines() {
-        let line = line.map_err(|e| AuditError::Io {
-            path: path.to_owned(),
-            source: e,
-        })?;
-        if line.trim().is_empty() {
-            continue;
-        }
-
-        let record: Record = serde_json::from_str(&line).map_err(|e| AuditError::Json {
-            seq: count,
-            source: e,
-        })?;
-
-        if record.seq != count {
-            return Err(AuditError::SeqMismatch {
-                expected: count,
-                actual: record.seq,
-            });
-        }
-
-        let expected_hash = compute_entry_hash(
-            record.seq,
-            &record.timestamp,
-            &record.event,
-            &record.op_data,
-            &record.prev_hash,
-        );
-        if expected_hash != record.entry_hash {
-            return Err(AuditError::ChainBroken {
-                seq: record.seq,
-                expected: expected_hash,
-                actual: record.entry_hash,
-            });
-        }
-
-        count += 1;
-    }
-
-    Ok(count)
+    Ok(ChainVerifier::check_file(path)?.count())
 }
 
 #[cfg(test)]
@@ -441,6 +404,34 @@ mod tests {
             "expected ChainBroken at seq 0, got: {:?}",
             err
         );
+    }
+
+    /// Rewrite record 0 and recompute its hash, as an attacker would. Record 0 is
+    /// then consistent with itself, and only its link to record 1 gives it away.
+    #[test]
+    fn rewritten_record_with_recomputed_hash_is_detected() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.log");
+        let mut log = AuditLog::create(&path, &genesis()).unwrap();
+        let mut forged = log.append("a", serde_json::json!({"serial": 1})).unwrap();
+        let second = log.append("b", serde_json::json!({})).unwrap();
+
+        forged.op_data = serde_json::json!({"serial": 2});
+        forged.entry_hash = compute_entry_hash(
+            0,
+            &forged.timestamp,
+            &forged.event,
+            &forged.op_data,
+            &forged.prev_hash,
+        );
+        let line = |r: &Record| serde_json::to_string(r).unwrap() + "\n";
+        let text = line(&forged) + &line(&second);
+        fs::write(&path, &text).unwrap();
+
+        let is_link = |e: AuditError| matches!(e, AuditError::LinkBroken { seq: 1, .. });
+        assert!(is_link(verify_log(&path).unwrap_err()));
+        assert!(is_link(verify_log_bytes(text.as_bytes()).unwrap_err()));
+        assert!(is_link(AuditLog::open(&path).unwrap_err()));
     }
 
     #[test]

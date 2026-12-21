@@ -36,7 +36,7 @@ fn to_validate_snapshot(log: &HsmAuditLog) -> HsmLogSnapshot {
     }
 }
 
-/// Parse the raw staging AUDIT.LOG bytes into `anodize_audit::Record`s.
+/// Parse the newest AUDIT.LOG on the disc into `anodize_audit::Record`s.
 fn parse_disc_records(bytes: &[u8]) -> Vec<anodize_audit::Record> {
     std::str::from_utf8(bytes)
         .unwrap_or("")
@@ -88,7 +88,7 @@ pub fn validate_disc(
             };
 
             let disc_records = plan
-                .staging_audit_bytes
+                .disc_audit_bytes
                 .as_deref()
                 .map(parse_disc_records)
                 .unwrap_or_default();
@@ -162,7 +162,7 @@ mod tests {
                     message: "Disc is appendable".into(),
                 }]),
                 has_hsm,
-                staging_audit_bytes: None,
+                disc_audit_bytes: None,
                 last_hsm_log_seq: None,
             },
         }

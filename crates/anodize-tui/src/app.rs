@@ -613,13 +613,7 @@ impl App {
 
     /// Start the ValidateDisc ceremony.
     pub fn start_validate_disc(&mut self) {
-        use std::collections::BTreeMap;
-
-        use anodize_audit::validate::{
-            format_report, validate_disc_status, validate_landing_pad, validate_session_continuity,
-            DiscStatus, Finding, SessionSnapshot, Severity, StateFields,
-        };
-        use sha2::{Digest, Sha256};
+        use anodize_audit::validate::{format_report, validate_disc_status, DiscStatus};
 
         use crate::ceremony::io::{Env, ValidateDiscPlan};
         use crate::ceremony::run::{CeremonyRun, VaultConfig};
@@ -629,88 +623,24 @@ impl App {
             return;
         };
 
-        // Build session snapshots from prior sessions.
-        let mut snapshots: Vec<SessionSnapshot> = Vec::new();
-        for (i, sess) in self.disc.prior_sessions.iter().enumerate() {
-            let file_hashes: BTreeMap<String, String> = sess
-                .files
-                .iter()
-                .map(|f| {
-                    let hash = hex::encode(Sha256::digest(&f.data));
-                    (f.name.clone(), hash)
-                })
-                .collect();
-            let has_migration = file_hashes
-                .keys()
-                .any(|k| k.eq_ignore_ascii_case("MIGRATION.JSON"));
-            let state = if let Some(ref s) = self.disc.session_state {
-                StateFields {
-                    root_cert_sha256: s.root_cert_sha256.clone(),
-                    crl_number: s.crl_number,
-                    last_audit_hash: s.last_audit_hash.clone(),
-                    last_hsm_log_seq: s.last_hsm_log_seq,
-                    is_migration: has_migration,
-                    custodian_names: s.sss.custodians.iter().map(|c| c.name.clone()).collect(),
-                }
-            } else {
-                StateFields {
-                    root_cert_sha256: String::new(),
-                    crl_number: 0,
-                    last_audit_hash: String::new(),
-                    last_hsm_log_seq: None,
-                    is_migration: has_migration,
-                    custodian_names: vec![],
-                }
-            };
-            snapshots.push(SessionSnapshot {
-                index: i,
-                file_hashes,
-                audit_records: Vec::new(),
-                state,
-            });
-        }
-
-        // Run disc-level checks.
-        let mut findings: Vec<Finding> = Vec::new();
-        let disc_status = if self.disc.optical_dev.is_some() {
+        let mut findings = validate_disc_status(if self.disc.optical_dev.is_some() {
             DiscStatus::Incomplete
         } else {
             DiscStatus::Blank
-        };
-        findings.extend(validate_disc_status(disc_status));
-        findings.extend(validate_landing_pad(&snapshots));
-        findings.extend(validate_session_continuity(&snapshots));
-
-        // Audit chain check.
-        let staging_log = self.host.staging_log();
-        if staging_log.exists() {
-            match anodize_audit::verify_log(&staging_log) {
-                Ok(_count) => {
-                    findings.push(Finding {
-                        severity: Severity::Pass,
-                        check: "audit_chain".into(),
-                        message: "Audit log hash chain verified".into(),
-                    });
-                }
-                Err(e) => {
-                    findings.push(Finding {
-                        severity: Severity::Error,
-                        check: "audit_chain".into(),
-                        message: format!("Audit log hash chain FAILED: {e}"),
-                    });
-                }
-            }
-        } else {
-            findings.push(Finding {
-                severity: Severity::Warn,
-                check: "audit_chain".into(),
-                message: "No staging audit log found".into(),
-            });
-        }
+        });
+        findings.extend(crate::validation::validate_sessions(
+            &self.disc.prior_sessions,
+            self.profile_toml_bytes.as_deref(),
+        ));
 
         let initial_report = format_report(&findings);
         let has_hsm = self.hw.actor.is_some();
-        let staging_audit_bytes = std::fs::read(&staging_log).ok();
+        let disc_audit_bytes = self
+            .disc
+            .prior_sessions
+            .last()
+            .and_then(|s| s.files.iter().find(|f| f.name == "AUDIT.LOG"))
+            .map(|f| f.data.clone());
         let last_hsm_log_seq = self
             .disc
             .session_state
@@ -736,7 +666,7 @@ impl App {
             plan: ValidateDiscPlan {
                 initial_report,
                 has_hsm,
-                staging_audit_bytes,
+                disc_audit_bytes,
                 last_hsm_log_seq,
             },
         };

@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use crate::{compute_entry_hash, Record};
+use crate::{ChainVerifier, Record};
 
 // ── Finding types ──────────────────────────────────────────────────────────
 
@@ -59,7 +59,8 @@ pub struct SessionSnapshot {
 
 /// Subset of `SessionState` fields needed for validation.
 /// Avoids a dependency on `anodize-config`.
-#[derive(Debug, Clone)]
+/// All fields are empty when the session has no `STATE.JSON`.
+#[derive(Debug, Clone, Default)]
 pub struct StateFields {
     pub root_cert_sha256: String,
     pub crl_number: u64,
@@ -69,17 +70,24 @@ pub struct StateFields {
     pub is_migration: bool,
     /// Custodian names from `STATE.JSON`, for cross-checking rekey events.
     pub custodian_names: Vec<String>,
+    /// Serials in the revocation list.
+    pub revoked_serials: Vec<String>,
 }
 
 impl SessionSnapshot {
-    /// True if this session is the Track 1 landing pad — it carries the
-    /// [`crate::LANDING_PAD_MARKER`] file. Derived from `file_hashes` so it
-    /// needs no separate plumbing through the snapshot builders. The landing
-    /// pad predates the audit-chain genesis and has no `AUDIT.LOG`.
-    pub fn is_landing_pad(&self) -> bool {
+    fn has_file(&self, name: &str) -> bool {
         self.file_hashes
             .keys()
-            .any(|k| k.eq_ignore_ascii_case(crate::LANDING_PAD_MARKER))
+            .any(|k| k.eq_ignore_ascii_case(name))
+    }
+
+    /// True if this session is the Track 1 landing pad, which predates the
+    /// audit-chain genesis and has no `AUDIT.LOG`.
+    ///
+    /// The [`crate::LANDING_PAD_MARKER`] file alone does not say so: it is
+    /// carried forward into every later session.
+    pub fn is_landing_pad(&self) -> bool {
+        self.has_file(crate::LANDING_PAD_MARKER) && !self.has_file("AUDIT.LOG")
     }
 }
 
@@ -368,8 +376,9 @@ pub fn validate_session_continuity(sessions: &[SessionSnapshot]) -> Vec<Finding>
         // with identical content.  AUDIT.LOG and STATE.JSON are exempt from
         // the content check — they legitimately grow/change between session
         // directories and are verified separately by validate_audit_chain
-        // and the state-field checks above.
-        const MUTABLE_FILES: &[&str] = &["AUDIT.LOG", "STATE.JSON"];
+        // and the state-field checks. So does REVOKED.TOML: the check below
+        // makes sure revocations are only ever added.
+        const MUTABLE_FILES: &[&str] = &["AUDIT.LOG", "STATE.JSON", "REVOKED.TOML"];
         let mut missing: Vec<String> = Vec::new();
         let mut changed: Vec<String> = Vec::new();
         for (name, prev_hash) in &prev.file_hashes {
@@ -423,8 +432,24 @@ pub fn validate_session_continuity(sessions: &[SessionSnapshot]) -> Vec<Finding>
             }
         }
 
-        // root_cert_sha256 must not change across sessions.
-        if prev.state.root_cert_sha256 != curr.state.root_cert_sha256 {
+        let lost: Vec<&String> = prev
+            .state
+            .revoked_serials
+            .iter()
+            .filter(|r| !curr.state.revoked_serials.contains(r))
+            .collect();
+        if !lost.is_empty() {
+            findings.push(Finding {
+                severity: Severity::Error,
+                check: format!("session.revocations[{}→{}]", i - 1, i),
+                message: format!("Session {i} no longer lists revoked serial(s): {lost:?}"),
+            });
+        }
+
+        // root_cert_sha256 must not change once the CA exists.
+        if !prev.state.root_cert_sha256.is_empty()
+            && prev.state.root_cert_sha256 != curr.state.root_cert_sha256
+        {
             findings.push(Finding {
                 severity: Severity::Error,
                 check: format!("session.root_cert[{}→{}]", i - 1, i),
@@ -479,11 +504,11 @@ pub fn validate_landing_pad(sessions: &[SessionSnapshot]) -> Vec<Finding> {
     let Some(first) = sessions.first() else {
         return Vec::new();
     };
-    if first.is_landing_pad() {
+    if first.has_file(crate::LANDING_PAD_MARKER) {
         vec![Finding {
             severity: Severity::Pass,
             check: "session.landing_pad".into(),
-            message: "Session 0 is a Track 1 landing pad".into(),
+            message: format!("Session 0 carries {}", crate::LANDING_PAD_MARKER),
         }]
     } else {
         vec![Finding {
@@ -530,68 +555,59 @@ pub fn validate_audit_chain(sessions: &[SessionSnapshot]) -> Vec<Finding> {
             continue;
         }
 
-        let mut ok = true;
-        for (j, record) in session.audit_records.iter().enumerate() {
-            if record.seq != j as u64 {
-                findings.push(Finding {
-                    severity: Severity::Error,
-                    check: check.clone(),
-                    message: format!(
-                        "Sequence mismatch at position {j}: expected seq {j}, got {}",
-                        record.seq
-                    ),
-                });
-                ok = false;
-                break;
-            }
-
-            let expected = compute_entry_hash(
-                record.seq,
-                &record.timestamp,
-                &record.event,
-                &record.op_data,
-                &record.prev_hash,
-            );
-            if expected != record.entry_hash {
-                findings.push(Finding {
-                    severity: Severity::Error,
-                    check: check.clone(),
-                    message: format!(
-                        "Hash chain broken at seq {}: expected {}, got {}",
-                        record.seq, expected, record.entry_hash
-                    ),
-                });
-                ok = false;
-                break;
-            }
-        }
-
-        if ok {
-            findings.push(Finding {
+        let mut chain = ChainVerifier::default();
+        match session
+            .audit_records
+            .iter()
+            .try_for_each(|r| chain.check(r))
+        {
+            Ok(()) => findings.push(Finding {
                 severity: Severity::Pass,
-                check: check.clone(),
-                message: format!("Hash chain valid ({} records)", session.audit_records.len()),
-            });
+                check,
+                message: format!("Hash chain valid ({} records)", chain.count()),
+            }),
+            Err(e) => findings.push(Finding {
+                severity: Severity::Error,
+                check,
+                message: format!("Hash chain broken: {e}"),
+            }),
         }
 
-        // Cross-check last_audit_hash in STATE.JSON.
-        if let Some(last) = session.audit_records.last() {
-            if last.entry_hash == session.state.last_audit_hash {
-                findings.push(Finding {
-                    severity: Severity::Pass,
-                    check: format!("audit.state_hash[session {}]", session.index),
-                    message: "STATE.JSON last_audit_hash matches log tail".into(),
-                });
-            } else {
-                findings.push(Finding {
+        // STATE.JSON names the log tail as of the last completed operation.
+        // Intents burned since then carry the older STATE.JSON forward, so only
+        // intent records may follow the one it names.
+        let last = &session.state.last_audit_hash;
+        if !last.is_empty() {
+            let check = format!("audit.state_hash[session {}]", session.index);
+            let named = session
+                .audit_records
+                .iter()
+                .position(|r| r.entry_hash == *last);
+            findings.push(match named {
+                None => Finding {
                     severity: Severity::Error,
-                    check: format!("audit.state_hash[session {}]", session.index),
-                    message: format!(
-                        "STATE.JSON last_audit_hash ({}) != log tail ({})",
-                        session.state.last_audit_hash, last.entry_hash
-                    ),
-                });
-            }
+                    check,
+                    message: format!("STATE.JSON last_audit_hash ({last}) is not in the log"),
+                },
+                Some(at) => {
+                    let after = &session.audit_records[at + 1..];
+                    match after.iter().find(|r| !r.event.ends_with(".intent")) {
+                        Some(r) => Finding {
+                            severity: Severity::Error,
+                            check,
+                            message: format!(
+                                "STATE.JSON is older than audit record {} ({})",
+                                r.seq, r.event
+                            ),
+                        },
+                        None => Finding {
+                            severity: Severity::Pass,
+                            check,
+                            message: "STATE.JSON last_audit_hash matches the log".into(),
+                        },
+                    }
+                }
+            });
         }
     }
 
@@ -872,6 +888,7 @@ pub fn format_report(findings: &[Finding]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::compute_entry_hash;
 
     fn make_record(seq: u64, event: &str, prev_hash: &str) -> Record {
         let timestamp = "2026-01-01T00:00:00Z";
@@ -929,6 +946,7 @@ mod tests {
                 last_hsm_log_seq: None,
                 is_migration: false,
                 custodian_names: vec![],
+                revoked_serials: vec![],
             },
         }
     }
@@ -1061,6 +1079,7 @@ mod tests {
                 last_hsm_log_seq: None,
                 is_migration: false,
                 custodian_names: vec![],
+                revoked_serials: vec![],
             },
         };
         let s1 = SessionSnapshot {
@@ -1079,6 +1098,7 @@ mod tests {
                 last_hsm_log_seq: None,
                 is_migration: false,
                 custodian_names: vec![],
+                revoked_serials: vec![],
             },
         };
         let findings = validate_audit_chain(&[s0, s1]);
@@ -1235,6 +1255,7 @@ mod tests {
                 last_hsm_log_seq: None,
                 is_migration: false,
                 custodian_names: vec![],
+                revoked_serials: vec![],
             },
         };
         // Session 1 starts with a record whose prev_hash doesn't match session 0's
@@ -1260,6 +1281,7 @@ mod tests {
                 last_hsm_log_seq: None,
                 is_migration: false,
                 custodian_names: vec![],
+                revoked_serials: vec![],
             },
         };
         let findings = validate_audit_chain(&[s0, s1]);
@@ -1395,6 +1417,7 @@ mod tests {
                 last_hsm_log_seq: None,
                 is_migration: false,
                 custodian_names: vec![],
+                revoked_serials: vec![],
             },
         };
         let findings = validate_state_consistency(&[s]);
@@ -1418,6 +1441,7 @@ mod tests {
                 last_hsm_log_seq: None,
                 is_migration: false,
                 custodian_names: vec![],
+                revoked_serials: vec![],
             },
         };
         let findings = validate_state_consistency(&[s]);
@@ -1440,6 +1464,7 @@ mod tests {
                 last_hsm_log_seq: None,
                 is_migration: false,
                 custodian_names: vec![],
+                revoked_serials: vec![],
             },
         };
         let findings = validate_state_consistency(&[s]);
@@ -1462,6 +1487,7 @@ mod tests {
                 last_hsm_log_seq: None,
                 is_migration: false,
                 custodian_names: vec![],
+                revoked_serials: vec![],
             },
         };
         let findings = validate_state_consistency(&[s]);
@@ -1483,6 +1509,7 @@ mod tests {
                 last_hsm_log_seq: None,
                 is_migration: false,
                 custodian_names: vec!["Alice".into(), "Bob".into()],
+                revoked_serials: vec![],
             },
         };
         let s1 = SessionSnapshot {
@@ -1496,6 +1523,7 @@ mod tests {
                 last_hsm_log_seq: None,
                 is_migration: false,
                 custodian_names: vec!["Charlie".into(), "Diana".into()],
+                revoked_serials: vec![],
             },
         };
         let findings = validate_state_consistency(&[s0, s1]);
@@ -1517,6 +1545,7 @@ mod tests {
                 last_hsm_log_seq: None,
                 is_migration: false,
                 custodian_names: vec!["Alice".into(), "Bob".into()],
+                revoked_serials: vec![],
             },
         };
         let s1 = SessionSnapshot {
@@ -1530,6 +1559,7 @@ mod tests {
                 last_hsm_log_seq: None,
                 is_migration: false,
                 custodian_names: vec!["Charlie".into(), "Diana".into()],
+                revoked_serials: vec![],
             },
         };
         let findings = validate_state_consistency(&[s0, s1]);
@@ -1551,6 +1581,7 @@ mod tests {
                 last_hsm_log_seq: Some(10),
                 is_migration: false,
                 custodian_names: vec![],
+                revoked_serials: vec![],
             },
         };
         let s1 = SessionSnapshot {
@@ -1564,6 +1595,7 @@ mod tests {
                 last_hsm_log_seq: Some(20),
                 is_migration: false,
                 custodian_names: vec![],
+                revoked_serials: vec![],
             },
         };
         let findings = validate_state_consistency(&[s0, s1]);
@@ -1585,6 +1617,7 @@ mod tests {
                 last_hsm_log_seq: Some(20),
                 is_migration: false,
                 custodian_names: vec![],
+                revoked_serials: vec![],
             },
         };
         let s1 = SessionSnapshot {
@@ -1598,6 +1631,7 @@ mod tests {
                 last_hsm_log_seq: Some(10),
                 is_migration: false,
                 custodian_names: vec![],
+                revoked_serials: vec![],
             },
         };
         let findings = validate_state_consistency(&[s0, s1]);
@@ -1684,5 +1718,54 @@ mod tests {
         assert!(findings
             .iter()
             .any(|f| f.severity == Severity::Error && f.message.contains("missing")));
+    }
+
+    /// The marker is in every session of a real disc. A chain break must still
+    /// be found.
+    #[test]
+    fn chain_is_checked_in_sessions_that_carry_the_landing_pad_marker() {
+        let files = &[crate::LANDING_PAD_MARKER, "AUDIT.LOG"];
+        let mut s = make_session(1, files, &["key.generate", "cert.issue"], 0);
+        assert!(!s.is_landing_pad());
+        s.audit_records[1].entry_hash = "deadbeef".repeat(8);
+        assert!(validate_audit_chain(&[s])
+            .iter()
+            .any(|f| f.severity == Severity::Error && f.check.starts_with("audit.chain")));
+    }
+
+    #[test]
+    fn only_intents_may_follow_the_state_hash() {
+        for (events, expected) in [
+            (["cert.root.issue", "crl.intent"], Severity::Pass),
+            (["cert.root.issue", "crl.issue"], Severity::Error),
+        ] {
+            let mut s = make_session(1, &["AUDIT.LOG"], &events, 0);
+            s.state.last_audit_hash = s.audit_records[0].entry_hash.clone();
+            let findings = validate_audit_chain(&[s]);
+            let f = findings
+                .iter()
+                .find(|f| f.check.starts_with("audit.state_hash"))
+                .unwrap();
+            assert_eq!(f.severity, expected, "{f}");
+        }
+    }
+
+    #[test]
+    fn revocations_may_be_added_but_not_removed() {
+        let with = |i, serials: &[&str]| {
+            let mut s = make_session(i, &["AUDIT.LOG"], &["a"], 0);
+            s.file_hashes
+                .insert("REVOKED.TOML".into(), format!("{serials:?}"));
+            s.state.revoked_serials = serials.iter().map(|s| s.to_string()).collect();
+            s
+        };
+        let errors = |a, b| {
+            validate_session_continuity(&[a, b])
+                .iter()
+                .filter(|f| f.severity == Severity::Error)
+                .count()
+        };
+        assert_eq!(errors(with(0, &["01"]), with(1, &["01", "02"])), 0);
+        assert_eq!(errors(with(0, &["01", "02"]), with(1, &["02"])), 1);
     }
 }

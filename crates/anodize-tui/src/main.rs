@@ -21,6 +21,7 @@ mod media;
 mod modes;
 mod theme;
 mod tui;
+mod validation;
 
 use std::path::PathBuf;
 use std::time::Duration;

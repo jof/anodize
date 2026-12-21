@@ -187,7 +187,7 @@ pub struct ValidateDiscPlan {
     /// Whether an HSM device is available for audit-log cross-check.
     pub has_hsm: bool,
     /// Raw AUDIT.LOG bytes from staging, for HSM cross-check parsing.
-    pub staging_audit_bytes: Option<Vec<u8>>,
+    pub disc_audit_bytes: Option<Vec<u8>>,
     /// Last reconciled HSM log sequence from STATE.JSON.
     pub last_hsm_log_seq: Option<u64>,
 }

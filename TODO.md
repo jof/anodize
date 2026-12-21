@@ -59,29 +59,6 @@ after a system crash or unexpected power loss.
 When pairing two HSMs together, we shouldn't gather share inputs from the operators and the HSM PIN is not needed for this operation.
 
 
-## Validation: session continuity errors on normal ceremony flow
-
-A clean ceremony run (bootstrap → sign → backup) produces 4 continuity ERRORs in
-the validation tool because different phases write different file sets:
-
-1. **Seed-only session has no AUDIT.LOG** — the initial seed session writes only
-   `SEED.TXT` without an `AUDIT.LOG`, so the next session appears to lose it.
-2. **SEED.TXT dropped after root cert generation** — the record session replaces
-   the file set with `ROOT.CRT`, `ROOT.CRL`, `AUDIT.LOG`, `STATE.JSON`.
-3. **STATE.JSON not carried into subsequent intents** — intent sessions only
-   write `AUDIT.LOG` + operation-specific files, losing `STATE.JSON`.
-4. **ROOT.CRT/CRL dropped in later record sessions** — backup record sessions
-   only write `AUDIT.LOG`.
-
-Possible fixes:
-- **Superset invariant**: each session's ISO should include all files from the
-  previous session plus any new/changed files.  `write_session_inner` should
-  merge the prior session's file set with the new files before calling `build_iso`.
-- **Or relax the validator**: make continuity a WARN instead of ERROR when the
-  missing files are expected for the phase transition (e.g. SEED consumed after
-  bootstrap, STATE.JSON only in record sessions).  The validator should
-  understand the ceremony phase model.
-
 ## BD-R SRM session management investigation
 
 BUFFALO USB BD-R drive (profile 0x0041, BD-R SRM) accepted CLOSE SESSION

@@ -343,6 +343,72 @@ fn slow_verification_after_migration_can_be_retried() {
 }
 
 #[test]
+fn validate_passes_on_a_healthy_disc_and_exports_the_report() {
+    let Some((mut rig, cards)) = with_root() else {
+        return;
+    };
+    put_csr(&rig);
+    rig.sign_csr(&cards[..2]);
+    rig.reboot();
+    rig.setup();
+    rig.on("Select Operation", '8');
+    rig.on("Disc Validation Report", 'q');
+    rig.wait("Disc validation");
+    let report = String::from_utf8(rig.shuttle_file("VALIDATE.LOG")).unwrap();
+    assert!(!report.contains("[ERROR]"), "{report}");
+    assert!(!report.contains("[WARN]"), "{report}");
+    assert!(report.contains("Hash chain valid"), "{report}");
+}
+
+#[test]
+fn validation_finds_tampering_on_a_real_disc() {
+    let Some((mut rig, cards)) = with_root() else {
+        return;
+    };
+    put_csr(&rig);
+    rig.sign_csr(&cards[..2]);
+    let clean = rig.sessions();
+    let profile = rig.shuttle_file("profile.toml");
+    let errors = |sessions: &[SessionEntry]| -> Vec<String> {
+        crate::validation::validate_sessions(sessions, Some(&profile))
+            .iter()
+            .filter(|f| f.severity != anodize_audit::validate::Severity::Pass)
+            .map(|f| f.check.clone())
+            .collect()
+    };
+    assert_eq!(errors(&clean), [] as [String; 0]);
+
+    let tamper = |name: &str, edit: &dyn Fn(&mut Vec<u8>)| {
+        let mut s = clean.clone();
+        let last = s.last_mut().unwrap();
+        edit(&mut last.files.iter_mut().find(|f| f.name == name).unwrap().data);
+        errors(&s)
+    };
+    let caught = tamper("AUDIT.LOG", &|log| {
+        // Drop the last record: the log is shorter but still consistent.
+        let cut = log[..log.len() - 1]
+            .iter()
+            .rposition(|&b| b == b'\n')
+            .unwrap();
+        log.truncate(cut + 1);
+    });
+    assert_eq!(caught, ["audit.state_hash[session 4]"]);
+
+    let caught = tamper("OPS.CRT", &|der| *der.last_mut().unwrap() ^= 1);
+    assert_eq!(caught, ["cert.intermediate_chain"]);
+
+    let caught = tamper("ROOT.CRT", &|der| *der.last_mut().unwrap() ^= 1);
+    assert!(
+        caught.contains(&"session.continuity[3→4]".to_string()),
+        "{caught:?}"
+    );
+    assert!(
+        caught.contains(&"cert.root_self_signed".to_string()),
+        "{caught:?}"
+    );
+}
+
+#[test]
 fn disc_sync_brings_a_paired_backup_up_to_date() {
     let Some((mut rig, cards)) = with_root() else {
         return;
