@@ -92,6 +92,8 @@ pub struct TrackInfo {
     #[allow(dead_code)]
     pub free_blocks: u32,
     pub blank: bool,
+    /// The drive says that `nwa` means something, so the track is not closed.
+    pub nwa_valid: bool,
 }
 
 /// READ TRACK INFORMATION (0x52) for a given track number (1-based).
@@ -116,6 +118,7 @@ pub fn read_track_info(dev: &SgDev, track: u8) -> Result<TrackInfo> {
         nwa,
         free_blocks,
         blank,
+        nwa_valid: buf[7] & 0x01 != 0,
     })
 }
 

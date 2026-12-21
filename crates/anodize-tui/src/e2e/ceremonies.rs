@@ -15,7 +15,7 @@ use crate::media::{IsoFile, SessionEntry};
 const CUSTODIANS: &[&str] = &["Alice", "Bob", "Carol"];
 
 /// A machine whose root CA exists, sitting at the operation menu.
-fn with_root() -> Option<(Rig, Vec<Card>)> {
+pub(super) fn with_root() -> Option<(Rig, Vec<Card>)> {
     let mut rig = Rig::new()?;
     rig.setup_blank_disc();
     let cards = rig.init_root(CUSTODIANS, 2);
@@ -33,7 +33,7 @@ fn put_csr(rig: &Rig) {
 
 /// The properties every disc must have after every operation.
 #[track_caller]
-fn assert_disc_sound(rig: &Rig) {
+pub(super) fn assert_disc_sound(rig: &Rig) {
     let sessions = rig.sessions();
     let profile = rig.shuttle_file("profile.toml");
     let genesis = hex::encode(anodize_audit::genesis_hash(&profile));
@@ -140,7 +140,7 @@ fn sign_csr_after_reboot_with_any_quorum() {
 // ── Revocation ───────────────────────────────────────────────────────────────
 
 /// Serials in the newest CRL.
-fn revoked(rig: &Rig, n: u64) -> Vec<String> {
+pub(super) fn revoked(rig: &Rig, n: u64) -> Vec<String> {
     let der = rig.disc_file(&format!("ROOT-CRL-{n:03}.CRL"));
     let root = Certificate::from_der(&rig.disc_file("ROOT.CRT")).unwrap();
     anodize_ca::verify_crl_issued_by(&der, &root).unwrap();
@@ -201,7 +201,7 @@ fn revoke_then_refresh_crl() {
 }
 
 /// Type a serial by hand and return the screen after confirming the reason.
-fn revoke_manually(rig: &mut Rig, serial: &str) {
+pub(super) fn revoke_manually(rig: &mut Rig, serial: &str) {
     rig.on("Select Operation", '3');
     rig.on("Revoke Certificate", 'm');
     rig.wait("Serial number (hex)");

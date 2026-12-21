@@ -28,9 +28,17 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - An HSM that was lost can be removed from the fleet while finishing or undoing
   a Re-key.
 - `anodize-recover` accepts both sets of shares while a Re-key is unfinished.
+- Setup stops at a disc whose newest session cannot be read. Going on without it
+  needs a confirmation, which is recorded on the disc, and the next CRL skips
+  the numbers that the lost session may have used.
+- Validation, setup and the disc inspector name every track that cannot be read.
+- Disc Sync refuses a disc whose newest session cannot be read.
 
 ### Fixed
 
+- A session that could not be read was skipped without telling anybody. If it was
+  the newest, its revocations were forgotten, and the next CRL reused its number.
+- A disc without any readable session was taken for a blank one.
 - One HSM that refused the PIN kept the others in the fleet from being used.
 - InitRoot could pick an HSM that was already in use instead of a fresh one.
 - Re-key always failed on a CA with an HSM in its fleet.

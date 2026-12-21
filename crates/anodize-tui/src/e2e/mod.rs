@@ -6,6 +6,7 @@
 
 mod ceremonies;
 mod compat;
+mod lost_sessions;
 mod rekey;
 mod rig;
 mod yubihsm;

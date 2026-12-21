@@ -199,6 +199,100 @@ pub struct DiscScan {
     pub capacity_summary: String,
     /// How many more sessions the disc can accept.
     pub sessions_remaining: u16,
+    /// Tracks whose session could not be read back, oldest first.
+    pub bad_tracks: Vec<BadTrack>,
+}
+
+/// A track whose session could not be read back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BadTrack {
+    pub number: u8,
+    pub kind: BadTrackKind,
+    /// What went wrong while reading it.
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BadTrackKind {
+    /// The burn never finished, so nothing on the disc was ever relied on.
+    CutOff,
+    /// A later track holds its session too.
+    Repeated,
+    /// Later tracks were written by a program that did not know its session.
+    NotRepeated,
+    /// It was closed, and no later track can be read: the latest state of the
+    /// CA may be in here.
+    Newest,
+}
+
+impl BadTrack {
+    pub fn describe(&self) -> String {
+        let n = self.number;
+        match self.kind {
+            BadTrackKind::CutOff => {
+                format!("Track {n} is from a burn that was cut off. Its session never counted.")
+            }
+            BadTrackKind::Repeated => {
+                format!("Track {n} cannot be read. A later track repeats its session.")
+            }
+            BadTrackKind::NotRepeated => {
+                format!("Track {n} cannot be read, and no later track repeats its session.")
+            }
+            BadTrackKind::Newest => {
+                format!("Track {n}, the newest, cannot be read. The latest state may be in it.")
+            }
+        }
+    }
+}
+
+/// What reading one track gave.
+enum TrackRead {
+    /// Names of the session directories in its image.
+    Sessions(Vec<String>),
+    CutOff(String),
+    Unreadable(String),
+}
+
+/// Say what each bad track means, given all tracks from the first to the last.
+///
+/// An image holds the directories of all sessions known when it was written,
+/// and one of its own. So the first readable track after a bad one shows
+/// whether the program that wrote it could still read the bad one.
+fn judge_tracks(tracks: Vec<(u8, TrackRead)>) -> Vec<BadTrack> {
+    let mut bad: Vec<BadTrack> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for (number, read) in tracks {
+        let (kind, reason) = match read {
+            TrackRead::Sessions(names) => {
+                let new = names.into_iter().filter(|n| seen.insert(n.clone())).count();
+                let open: Vec<_> = bad
+                    .iter_mut()
+                    .filter(|b| b.kind == BadTrackKind::Newest)
+                    .collect();
+                let kind = if new > open.len() {
+                    BadTrackKind::Repeated
+                } else {
+                    BadTrackKind::NotRepeated
+                };
+                open.into_iter().for_each(|b| b.kind = kind);
+                continue;
+            }
+            TrackRead::CutOff(reason) => (BadTrackKind::CutOff, reason),
+            TrackRead::Unreadable(reason) => (BadTrackKind::Newest, reason),
+        };
+        bad.push(BadTrack {
+            number,
+            kind,
+            reason,
+        });
+    }
+    bad
+}
+
+/// The bad tracks that may hold the latest state of the CA. While there are any,
+/// what was read from the disc must not be taken for its current state.
+pub fn lost_newest(bad_tracks: &[BadTrack]) -> impl Iterator<Item = &BadTrack> {
+    bad_tracks.iter().filter(|b| b.kind == BadTrackKind::Newest)
 }
 
 /// Open a device, verify it holds an appendable write-once disc, read back all
@@ -244,14 +338,26 @@ pub fn scan_disc(dev: &Path) -> Result<DiscScan, String> {
     let is_cd = profile_is_cd(profile);
     let is_reported_blank = info.status == DiscStatus::Blank;
     let mut sessions: Vec<SessionEntry> = Vec::new();
+    let mut tracks: Vec<(u8, TrackRead)> = Vec::new();
     for track_num in 1..=255u8 {
+        // Each closed session has a track, so these must exist. The count may
+        // lag behind after a burn, but it never runs ahead.
+        let in_closed_session = u16::from(track_num) <= info.sessions;
         let track = match read_track_info(&sg, track_num) {
-            Ok(t) => t,
-            Err(_) => break, // no more tracks
+            Ok(t) if !t.blank => t,
+            other if in_closed_session => {
+                let reason = match other {
+                    Ok(_) => "the drive reports it as blank".into(),
+                    Err(e) => format!("the drive cannot locate it: {e:#}"),
+                };
+                tracing::warn!("track {track_num}: {reason}");
+                tracks.push((track_num, TrackRead::Unreadable(reason)));
+                continue;
+            }
+            // No more tracks, or the blank/invisible one after the data.
+            _ => break,
         };
-        if track.blank {
-            break; // reached the blank/invisible track — no more data
-        }
+        let never_closed = !in_closed_session && track.nwa_valid && track.nwa > track.start_lba;
         // CD-R tracks may have a 150-sector (2-second) Red Book pregap
         // before the data area.  DVD and BD do not have pregaps.  Only
         // attempt the pregap-skip probe on CD profiles to avoid issuing
@@ -277,25 +383,35 @@ pub fn scan_disc(dev: &Path) -> Result<DiscScan, String> {
             // BD-R / DVD-R / small CD tracks: read from track start directly
             &[(track.start_lba, data_sectors)]
         };
-        let mut parsed = false;
+        let mut result = Err(anyhow::anyhow!("no data"));
+        let mut cut_off = never_closed;
         for &(read_lba, read_n) in candidates {
             let mut image = vec![0u8; read_n * iso9660::SECTOR];
-            if read_sectors(&sg, read_lba, &mut image).is_err() {
-                continue;
-            }
-            match iso9660::parse_iso(&image, read_lba) {
-                Ok(entries) => {
-                    sessions.extend(entries);
-                    parsed = true;
-                    break;
-                }
-                Err(_) => continue,
+            result = read_sectors(&sg, read_lba, &mut image).and_then(|()| {
+                iso9660::parse_iso(&image, read_lba).inspect_err(|_| {
+                    cut_off |= iso9660::is_cut_off(&image);
+                })
+            });
+            if result.is_ok() {
+                break;
             }
         }
-        if !parsed {
-            tracing::warn!("cannot parse ISO for track {track_num}");
+        let read = match result {
+            Ok(entries) => {
+                let names = entries.iter().map(|e| e.dir_name.clone()).collect();
+                sessions.extend(entries);
+                TrackRead::Sessions(names)
+            }
+            Err(e) if cut_off => TrackRead::CutOff(format!("{e:#}")),
+            Err(e) => TrackRead::Unreadable(format!("{e:#}")),
+        };
+        if let TrackRead::CutOff(reason) | TrackRead::Unreadable(reason) = &read {
+            tracing::warn!("cannot read the session in track {track_num}: {reason}");
         }
+        tracks.push((track_num, read));
     }
+    let recorded_tracks = tracks.len();
+    let bad_tracks = judge_tracks(tracks);
     sessions.sort_by(|a, b| a.dir_name.cmp(&b.dir_name));
     sessions.dedup_by(|a, b| a.dir_name == b.dir_name);
     if is_reported_blank && !sessions.is_empty() {
@@ -306,9 +422,10 @@ pub fn scan_disc(dev: &Path) -> Result<DiscScan, String> {
         );
     }
 
-    // Capacity — derive used count from actually-parsed sessions
+    // Capacity — derive used count from actually-parsed sessions. Bad tracks
+    // take up room as well.
     let max = max_sessions_for_profile(profile);
-    let used = sessions.len() as u16;
+    let used = sessions.len().max(recorded_tracks) as u16;
     let remaining = max.saturating_sub(used);
     let name = profile_name(profile);
     let capacity_summary = format!("{name}: {used} used, {remaining} remaining (max {max})");
@@ -317,6 +434,7 @@ pub fn scan_disc(dev: &Path) -> Result<DiscScan, String> {
         sessions,
         capacity_summary,
         sessions_remaining: remaining,
+        bad_tracks,
     })
 }
 

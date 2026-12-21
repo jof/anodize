@@ -76,7 +76,11 @@ One JSON object per line: `seq`, `timestamp`, `event`, `op_data`, `prev_hash`,
 Events: `cert.root.intent`, `cert.root.issue`, `cert.csr.intent`,
 `cert.intermediate.issue`, `cert.revoke.intent`, `cert.revoke`, `crl.intent`,
 `crl.issue`, `sss.rekey.intent`, `sss.rekey.prepared`, `sss.rekey`,
-`sss.rekey.abandoned`, `hsm.backup.intent`, `hsm.backup.pair`, `hsm.backup.key`. Validation depends on these names.
+`sss.rekey.abandoned`, `hsm.backup.intent`, `hsm.backup.pair`, `hsm.backup.key`,
+`disc.sessions_given_up`. Validation depends on these names.
+
+`disc.sessions_given_up` has a `crl_number` that the next CRL must exceed.
+Releases without it ignore that, and may reuse the number of a lost CRL.
 
 **Held by** the unit tests in `anodize-audit`, and by reading the fixtures' logs.
 

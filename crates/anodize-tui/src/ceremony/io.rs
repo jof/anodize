@@ -264,6 +264,21 @@ pub struct LandingPadPlan {
     pub build_info: Option<String>,
 }
 
+/// Plan for going on although the newest sessions on the disc cannot be read.
+#[derive(Debug, Clone)]
+pub struct GiveUpSessionsPlan {
+    /// The tracks that nobody could read.
+    pub tracks: Vec<crate::media::BadTrack>,
+    /// Directory of the newest session that can be read.
+    pub newest_readable: String,
+    /// The last entry in its audit log. After an intent, the lost session was
+    /// most likely the record of the same operation.
+    pub last_event: String,
+    /// The highest CRL number in it, and how many certificates it revokes.
+    pub last_crl_number: u64,
+    pub revocations: usize,
+}
+
 /// Read-only environment handed to a script, generic over the operation's plan.
 /// Built from disc/profile state before the ceremony thread is spawned.
 #[derive(Debug, Clone)]
@@ -686,6 +701,12 @@ pub trait Archive {
     /// `-landing` session-directory suffix.
     fn write_landing_pad(&mut self, _files: &[MigrationFile]) -> Result<(), Abort> {
         Err(Abort::new("write_landing_pad not supported"))
+    }
+
+    /// Burn one session that only adds `event` to the audit log. For facts about
+    /// the disc: it needs no intent, because no HSM key is used.
+    fn commit_note(&mut self, _event: IntentEvent) -> Result<(), Abort> {
+        Err(Abort::new("commit_note not supported"))
     }
 
     /// Write files directly to the shuttle USB without requiring a disc commit.

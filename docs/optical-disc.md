@@ -89,6 +89,35 @@ Minimum ISO image size is **300 sectors** (614 KiB). Images are zero-padded to t
 
 ---
 
+## Tracks that cannot be read
+
+Every image repeats the directories of the sessions known when it was written.
+Losing an old track therefore does no harm, but losing the newest one takes the
+CA back to an older state. `scan_disc` reports each track it cannot read as one
+of these (`BadTrackKind`):
+
+| Kind | How it is told | Setup |
+|---|---|---|
+| `CutOff` | Never closed, or closed but shorter than its volume descriptor says. The burn failed, so nothing relied on it | Note |
+| `Repeated` | The next readable track holds its session | Note |
+| `NotRepeated` | The next readable track was written without it, by an older release or after the operator gave it up | Note |
+| `Newest` | Closed, and no readable track follows | Stop |
+
+At a stop, clean the disc, use another drive, or use the backup disc. The disc is
+scanned again all the time, and setup goes on as soon as the track can be read.
+
+If nothing helps, **[c]** goes on without the session. The operator confirms
+what will be forgotten, and one `-record` session with the audit event
+`disc.sessions_given_up` is burned before anything else can happen. Its
+`crl_number` is the highest number that the lost sessions may have used, and the
+next CRL gets the one after it. If no session at all can be read, there is no way
+to go on with the disc.
+
+An interrupted burn can also end up as `Newest`: if the disc was damaged where
+the burn stopped, for example. The confirmation says that this case is harmless.
+
+---
+
 ## Rewritable media rejection
 
 At disc insert time, `GET CONFIGURATION` probes the media profile. Rewritable profiles are rejected:

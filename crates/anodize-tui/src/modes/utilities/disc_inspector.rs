@@ -340,6 +340,10 @@ pub fn gather_banner_from(disc: &DiscContext, fingerprint: Option<&str>) -> Vec<
         lines.push(format!("  Device: {}", dev.display()));
     }
 
+    for bad in &disc.bad_tracks {
+        lines.push(format!("  {}", bad.describe()));
+    }
+
     // Audit chain
     let chain_ok = crate::helpers::verify_audit_chain(&disc.prior_sessions);
     lines.push(format!(
@@ -735,6 +739,7 @@ mod tests {
         DiscContext {
             optical_dev: Some("/dev/sr0".into()),
             prior_sessions: sessions,
+            bad_tracks: Vec::new(),
             sessions_remaining: Some(10),
             disc_scan_rx: None,
             disc_error: None,

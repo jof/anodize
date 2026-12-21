@@ -596,6 +596,52 @@ impl App {
         self.set_status("Initializing disc — writing Track 1 landing pad…");
     }
 
+    /// Start the ceremony that puts on record that the CA goes on without the
+    /// newest session.
+    fn start_give_up_sessions(&mut self) {
+        use crate::ceremony::io::{Env, GiveUpSessionsPlan};
+        use crate::ceremony::run::CeremonyRun;
+        use anodize_config::state::SssMetadata;
+
+        // One for the record, and two for the operation after it.
+        if self.disc.sessions_remaining.is_some_and(|r| r < 3) {
+            self.set_status("The disc is too full to go on with it. Use the backup disc.");
+            return;
+        }
+        let sessions = &self.disc.prior_sessions;
+        let state = self.disc.session_state.as_ref();
+        let tracks: Vec<_> = crate::media::lost_newest(&self.disc.bad_tracks)
+            .cloned()
+            .collect();
+        let env = Env {
+            sss: state.map(|s| s.sss.clone()).unwrap_or(SssMetadata {
+                generation: 0,
+                threshold: 0,
+                total: 0,
+                custodians: Vec::new(),
+                pin_verify_hash: String::new(),
+                share_commitments: Vec::new(),
+            }),
+            plan: GiveUpSessionsPlan {
+                newest_readable: sessions
+                    .last()
+                    .map(|s| s.dir_name.clone())
+                    .unwrap_or_default(),
+                last_event: crate::helpers::last_audit_event(sessions)
+                    .unwrap_or_else(|| "(no audit log)".into()),
+                last_crl_number: crate::helpers::next_crl_number_from_sessions(sessions) - 1,
+                revocations: crate::helpers::load_revocation_from_sessions(sessions).len(),
+                tracks,
+            },
+        };
+        let archive = self.archive_config();
+
+        self.ceremony_run = Some(CeremonyRun::spawn_give_up_sessions(env, archive));
+        self.ceremony.state = CeremonyPhase::OperationSelect;
+        self.mode = Mode::Ceremony;
+        self.set_status("The newest session cannot be read. Going on without it needs a decision.");
+    }
+
     /// Full setup restart after a landing-pad write: reset to a fresh setup
     /// state so the operator re-runs every prerequisite (clock → shuttle → HSM
     /// → disc). The disc re-scan then finds the new landing pad and recognizes
@@ -633,6 +679,7 @@ impl App {
         } else {
             DiscStatus::Blank
         });
+        findings.extend(crate::validation::validate_tracks(&self.disc.bad_tracks));
         findings.extend(crate::validation::validate_sessions(
             &self.disc.prior_sessions,
             self.profile_toml_bytes.as_deref(),
@@ -1105,6 +1152,26 @@ impl App {
                 self.set_status(
                     "[1] Init Root  [2] Sign CSR  [3] Revoke  [4] CRL  [5] Re-key  [6] Migrate",
                 );
+            }
+            // The disc was read again since the menu was opened.
+            Action::SelectOperation(op)
+                if self.disc.newest_lost() && op != Operation::ValidateDisc =>
+            {
+                self.set_status(
+                    "Not now: the newest session on the disc cannot be read. See [F1] Setup.",
+                );
+            }
+            Action::ConfirmDisc if self.disc.newest_lost() => {
+                self.set_status("This disc cannot be used: its newest session cannot be read.");
+            }
+            Action::GiveUpNewestSession => {
+                if self.disc.newest_lost()
+                    && self.disc.optical_dev.is_some()
+                    && self.disc.disc_error.is_none()
+                    && !self.disc.prior_sessions.is_empty()
+                {
+                    self.start_give_up_sessions();
+                }
             }
             Action::ConfirmDisc => {
                 let ready = self.disc.optical_dev.is_some()

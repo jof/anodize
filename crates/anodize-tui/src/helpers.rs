@@ -146,9 +146,9 @@ pub fn load_revocation_from_sessions(
     Vec::new()
 }
 
-/// Determine the next CRL number by scanning audit logs in disc sessions.
-/// Returns last issued crl_number + 1, or 2 if no prior CRL issue found
-/// (1 is reserved for the initial CRL from root CA generation).
+/// Determine the next CRL number by scanning audit logs in disc sessions:
+/// one more than any that was issued, or that a session given up as unreadable
+/// may have issued.
 pub fn next_crl_number_from_sessions(sessions: &[SessionEntry]) -> u64 {
     let mut last = 0u64;
     for session in sessions.iter() {
@@ -158,7 +158,8 @@ pub fn next_crl_number_from_sessions(sessions: &[SessionEntry]) -> u64 {
                     continue;
                 }
                 if let Ok(record) = serde_json::from_slice::<serde_json::Value>(line) {
-                    if record.get("event").and_then(|v| v.as_str()) == Some("crl.issue") {
+                    let event = record.get("event").and_then(|v| v.as_str());
+                    if matches!(event, Some("crl.issue" | SESSIONS_GIVEN_UP)) {
                         if let Some(n) = record
                             .get("op_data")
                             .and_then(|d| d.get("crl_number"))
@@ -175,6 +176,18 @@ pub fn next_crl_number_from_sessions(sessions: &[SessionEntry]) -> u64 {
     }
     last + 1
 }
+
+/// Name and data of the last entry in the newest audit log.
+pub fn last_audit_event(sessions: &[SessionEntry]) -> Option<String> {
+    let log = load_audit_log_from_sessions(sessions)?;
+    let line = log.trim_ascii_end().rsplit(|&b| b == b'\n').next()?;
+    let r: anodize_audit::Record = serde_json::from_slice(line).ok()?;
+    Some(format!("{} {}", r.event, r.op_data))
+}
+
+/// Audit event: the newest sessions could not be read, and the operator chose to
+/// go on without them. Its `crl_number` is the highest they may have used.
+pub const SESSIONS_GIVEN_UP: &str = "disc.sessions_given_up";
 
 /// Generation number for the shares of the next Re-key: one more than any that
 /// was ever handed out, whether or not that Re-key was completed. Custodians

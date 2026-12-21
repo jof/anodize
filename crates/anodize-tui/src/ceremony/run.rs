@@ -417,6 +417,38 @@ impl CeremonyRun {
         Self::from_handle(handle, None)
     }
 
+    /// Spawn the ceremony that records the decision to go on without the newest
+    /// sessions. No HSM interaction.
+    pub fn spawn_give_up_sessions(
+        env: Env<super::io::GiveUpSessionsPlan>,
+        archive: ArchiveConfig,
+    ) -> Self {
+        use super::scripts::give_up_sessions::give_up_sessions;
+        let handle = CeremonyHandle::spawn(move |bridge| {
+            let mut op = ChannelOperator::new(&bridge);
+            let mut arc = DiscArchive::new(
+                &bridge,
+                archive.dev,
+                archive.prior_sessions,
+                archive.shuttle_mount,
+                archive.staging,
+                archive.mount_table,
+                archive.profile_bytes,
+                archive.timestamp,
+                archive.sessions_remaining,
+                archive.base_state,
+            );
+            let result = give_up_sessions(&mut op, &mut arc, &env);
+            write_ceremony_log(&bridge, &mut arc);
+            match result {
+                Ok(outcome) => Prompt::Done(outcome),
+                Err(abort) => Prompt::Aborted(abort.0),
+            }
+        });
+
+        Self::from_handle(handle, None)
+    }
+
     /// Spawn the MigrateDisc ceremony. No HSM interaction — pure disc copy.
     pub fn spawn_migrate_disc(env: Env<MigrateDiscPlan>, archive: ArchiveConfig) -> Self {
         let handle = CeremonyHandle::spawn(move |bridge| {

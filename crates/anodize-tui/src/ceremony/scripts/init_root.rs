@@ -389,6 +389,7 @@ pub(crate) mod tests {
         pub shuttles: usize,
         pub migrations: usize,
         pub shuttle_directs: usize,
+        pub notes: Vec<IntentEvent>,
     }
 
     impl FakeArchive {
@@ -399,6 +400,7 @@ pub(crate) mod tests {
                 shuttles: 0,
                 migrations: 0,
                 shuttle_directs: 0,
+                notes: Vec::new(),
             }
         }
     }
@@ -429,6 +431,10 @@ pub(crate) mod tests {
             _files: &[(&str, &[u8])],
         ) -> Result<(), Abort> {
             self.shuttles += 1;
+            Ok(())
+        }
+        fn commit_note(&mut self, event: IntentEvent) -> Result<(), Abort> {
+            self.notes.push(event);
             Ok(())
         }
         fn write_migration(

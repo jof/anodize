@@ -178,7 +178,13 @@ fn old_discs_validate_as_expected() {
         let path = PathBuf::from(format!("/emulated/validate-{name}"));
         let disc = Disc::load(&fixture_dir(&name).join("disc")).unwrap();
         Drive::install(&path).insert(disc);
-        let sessions = scan_disc(&path).unwrap().sessions;
+        let scan = scan_disc(&path).unwrap();
+        assert_eq!(
+            scan.bad_tracks,
+            [],
+            "{name}: a sound disc must not worry anybody"
+        );
+        let sessions = scan.sessions;
         let profile = std::fs::read(fixture_dir(&name).join("shuttle/profile.toml")).unwrap();
         let errors: Vec<String> = validate_sessions(&sessions, Some(&profile))
             .into_iter()
@@ -196,7 +202,9 @@ fn a_disc_migrated_in_june_2026_reads_back() {
     let read = |sub: &str| {
         let path = PathBuf::from(format!("/emulated/migrated-{sub}"));
         Drive::install(&path).insert(Disc::load(&dir.join(sub)).unwrap());
-        scan_disc(&path).unwrap().sessions
+        let scan = scan_disc(&path).unwrap();
+        assert_eq!(scan.bad_tracks, [], "{sub}");
+        scan.sessions
     };
     let (source, migrated) = (read("disc"), read("disc-migrated"));
     assert_eq!(migrated.len(), source.len() + 1);

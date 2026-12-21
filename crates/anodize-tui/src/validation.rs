@@ -17,7 +17,7 @@ use der::Decode;
 use sha2::{Digest, Sha256};
 use x509_cert::Certificate;
 
-use crate::media::SessionEntry;
+use crate::media::{BadTrack, BadTrackKind, SessionEntry};
 
 fn finding(severity: Severity, check: impl Into<String>, message: impl Into<String>) -> Finding {
     Finding {
@@ -48,6 +48,22 @@ fn file<'a>(session: &'a SessionEntry, name: &str) -> Option<&'a [u8]> {
         .map(|f| f.data.as_slice())
 }
 
+/// Report the tracks whose session could not be read.
+#[allow(dead_code)] // anodize-validate reads directories, not tracks
+pub fn validate_tracks(bad_tracks: &[BadTrack]) -> Vec<Finding> {
+    bad_tracks
+        .iter()
+        .map(|b| {
+            let severity = match b.kind {
+                BadTrackKind::CutOff => Severity::Warn,
+                _ => Severity::Error,
+            };
+            let check = format!("disc.track[{}]", b.number);
+            finding(severity, check, format!("{} ({})", b.describe(), b.reason))
+        })
+        .collect()
+}
+
 /// Check the sessions of a disc, oldest first. `profile` is the profile.toml
 /// in use, if there is one, to compare with the audit log's genesis hash.
 pub fn validate_sessions(sessions: &[SessionEntry], profile: Option<&[u8]>) -> Vec<Finding> {
@@ -65,6 +81,7 @@ pub fn validate_sessions(sessions: &[SessionEntry], profile: Option<&[u8]>) -> V
         findings.extend(check_genesis(&snapshots, profile));
     }
     findings.extend(validate_state_consistency(&snapshots));
+    findings.extend(check_given_up(&snapshots));
     if let Some(last) = sessions.last() {
         findings.extend(check_signatures(last));
         findings.extend(check_rekey(last));
@@ -156,6 +173,29 @@ fn check_genesis(snapshots: &[SessionSnapshot], profile: &[u8]) -> Option<Findin
             ),
         )
     })
+}
+
+/// The CA went on without a session that nobody could read.
+fn check_given_up(snapshots: &[SessionSnapshot]) -> Vec<Finding> {
+    snapshots
+        .iter()
+        .rev()
+        .find(|s| !s.audit_records.is_empty())
+        .into_iter()
+        .flat_map(|s| &s.audit_records)
+        .filter(|r| r.event == "disc.sessions_given_up")
+        .map(|r| {
+            finding(
+                Severity::Warn,
+                "audit.sessions_given_up",
+                format!(
+                    "On {} the CA went on without unreadable track(s) {}. Whatever \
+                     they recorded is missing.",
+                    r.timestamp, r.op_data["tracks"]
+                ),
+            )
+        })
+        .collect()
 }
 
 /// A Re-key that stopped half-way needs somebody to finish or undo it.

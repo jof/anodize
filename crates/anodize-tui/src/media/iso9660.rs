@@ -483,62 +483,81 @@ pub fn parse_iso(image: &[u8], lba_offset: u32) -> Result<Vec<SessionEntry>> {
     // ── Walk root directory ───────────────────────────────────────────────────
     let root_data = &image[root_lba * SECTOR..root_end];
     let mut sessions = Vec::new();
-    let mut pos = 0usize;
 
-    while pos < root_data.len() {
-        let rec_len = root_data[pos] as usize;
-        if rec_len == 0 {
-            // Zero padding at end of sector — advance to next sector boundary
-            let next = (pos / SECTOR + 1) * SECTOR;
-            if next >= root_data.len() {
-                break;
-            }
-            pos = next;
+    for rec in dir_records(root_data)? {
+        if !rec.is_dir {
             continue;
         }
-        if pos + rec_len > root_data.len() {
-            break;
-        }
-
-        let rec = &root_data[pos..pos + rec_len];
-        let flags = rec[25];
-        let id_len = rec[32] as usize;
-
-        // Skip "." (id = 0x00) and ".." (id = 0x01)
-        if id_len == 1 && (rec[33] == 0x00 || rec[33] == 0x01) {
-            pos += rec_len;
-            continue;
-        }
-
-        // Only process directory entries
-        if flags & 0x02 != 0 {
-            let dir_name = std::str::from_utf8(&rec[33..33 + id_len])
-                .unwrap_or("?")
-                .to_string();
-            let dir_lba_abs = u32::from_le_bytes(rec[2..6].try_into().unwrap());
-            let dir_lba = dir_lba_abs.wrapping_sub(lba_offset) as usize;
-            let dir_size = u32::from_le_bytes(rec[10..14].try_into().unwrap()) as usize;
-
-            // Reconstruct timestamp from 7-byte dir record field
-            let dt = &rec[18..25];
-            let timestamp = parse_dt7(dt);
-
-            // Read session subdir
-            let files = parse_subdir(image, dir_lba, dir_size, lba_offset)?;
-
-            sessions.push(SessionEntry {
-                dir_name,
-                timestamp,
-                files,
-            });
-        }
-
-        pos += rec_len;
+        let dir_lba = rec.lba.wrapping_sub(lba_offset) as usize;
+        sessions.push(SessionEntry {
+            dir_name: rec.name,
+            timestamp: rec.timestamp,
+            files: parse_subdir(image, dir_lba, rec.size, lba_offset)?,
+        });
     }
 
     // Sort by dir_name (lexicographic = chronological for YYYYMMDDTHHMMSSZ)
     sessions.sort_by(|a, b| a.dir_name.cmp(&b.dir_name));
     Ok(sessions)
+}
+
+/// True if `track`, read in full from its first sector, holds less than a whole
+/// image of ours. The burn was then cut off, and nobody was ever told that its
+/// session is on the disc.
+pub fn is_cut_off(track: &[u8]) -> bool {
+    let sectors = track.len() / SECTOR;
+    if !track.iter().take(16 * SECTOR).all(|&b| b == 0) {
+        return false; // the system area of our images is empty
+    }
+    let Some(pvd) = track.get(16 * SECTOR..17 * SECTOR) else {
+        return true;
+    };
+    if &pvd[..6] == b"\x01CD001" {
+        let declared = u32::from_le_bytes(pvd[80..84].try_into().unwrap()) as usize;
+        return pvd[40..].starts_with(b"ANODIZE ") && sectors < declared;
+    }
+    false
+}
+
+/// What this program needs from a directory record.
+struct DirRecord {
+    is_dir: bool,
+    name: String,
+    lba: u32,
+    size: usize,
+    timestamp: SystemTime,
+}
+
+/// The records of a directory, without "." and "..".
+fn dir_records(dir: &[u8]) -> Result<Vec<DirRecord>> {
+    let mut records = Vec::new();
+    let mut pos = 0usize;
+    while pos < dir.len() {
+        let len = dir[pos] as usize;
+        if len == 0 {
+            // Zero padding at the end of a sector.
+            pos = (pos / SECTOR + 1) * SECTOR;
+            continue;
+        }
+        let (Some(rec), true) = (dir.get(pos..pos + len), len > 33) else {
+            bail!("directory record at byte {pos} is damaged");
+        };
+        let Some(id) = rec.get(33..33 + rec[32] as usize) else {
+            bail!("directory record at byte {pos} has a damaged name");
+        };
+        pos += len;
+        if id == [0x00] || id == [0x01] {
+            continue;
+        }
+        records.push(DirRecord {
+            is_dir: rec[25] & 0x02 != 0,
+            name: std::str::from_utf8(id).unwrap_or("?").to_string(),
+            lba: u32::from_le_bytes(rec[2..6].try_into().unwrap()),
+            size: u32::from_le_bytes(rec[10..14].try_into().unwrap()) as usize,
+            timestamp: parse_dt7(&rec[18..25]),
+        });
+    }
+    Ok(records)
 }
 
 fn parse_subdir(
@@ -554,48 +573,23 @@ fn parse_subdir(
         bail!("session subdir LBA {dir_lba} outside image");
     };
     let mut files = Vec::new();
-    let mut pos = 0usize;
 
-    while pos < dir_data.len() {
-        let rec_len = dir_data[pos] as usize;
-        if rec_len == 0 {
-            let next = (pos / SECTOR + 1) * SECTOR;
-            if next >= dir_data.len() {
-                break;
-            }
-            pos = next;
+    for rec in dir_records(dir_data)? {
+        if rec.is_dir {
             continue;
         }
-        if pos + rec_len > dir_data.len() {
-            break;
-        }
-
-        let rec = &dir_data[pos..pos + rec_len];
-        let flags = rec[25];
-        let id_len = rec[32] as usize;
-
-        // Skip "." and ".." and any subdirectories
-        let is_dot = id_len == 1 && (rec[33] == 0x00 || rec[33] == 0x01);
-        if is_dot || (flags & 0x02 != 0) {
-            pos += rec_len;
-            continue;
-        }
-
-        let name = std::str::from_utf8(&rec[33..33 + id_len])
-            .unwrap_or("?")
-            .to_string();
-        let file_lba_abs = u32::from_le_bytes(rec[2..6].try_into().unwrap());
-        let file_lba = file_lba_abs.wrapping_sub(lba_offset) as usize;
-        let file_size = u32::from_le_bytes(rec[10..14].try_into().unwrap()) as usize;
-
-        let end = file_lba * SECTOR + file_size;
-        if end > image.len() {
-            bail!("file '{name}' data at LBA {file_lba_abs} (local {file_lba}) size {file_size} overruns image");
-        }
-        let data = image[file_lba * SECTOR..file_lba * SECTOR + file_size].to_vec();
-
-        files.push(IsoFile { name, data });
-        pos += rec_len;
+        let (name, size) = (rec.name, rec.size);
+        let file_lba = rec.lba.wrapping_sub(lba_offset) as usize;
+        let Some(data) = image.get(file_lba * SECTOR..file_lba * SECTOR + size) else {
+            bail!(
+                "file '{name}' data at LBA {} (local {file_lba}) size {size} overruns image",
+                rec.lba
+            );
+        };
+        files.push(IsoFile {
+            name,
+            data: data.to_vec(),
+        });
     }
 
     Ok(files)
@@ -666,6 +660,38 @@ mod tests {
             "image too small: {} bytes",
             img.len()
         );
+    }
+
+    #[test]
+    fn an_image_is_cut_off_until_its_last_sector_is_there() {
+        let s = make_session("20260425T143000_000000000Z", 1_000_000, &[("A", b"x")]);
+        let img = build_iso(&[s], 640);
+        assert!(!is_cut_off(&img));
+        // Drives may round the size of a closed track up.
+        let mut padded = img.clone();
+        padded.resize(img.len() + 20 * SECTOR, 0);
+        assert!(!is_cut_off(&padded));
+        for sectors in [0, 1, 16, 17, 18, 32, img.len() / SECTOR - 1] {
+            assert!(is_cut_off(&img[..sectors * SECTOR]), "{sectors}");
+        }
+        // Nothing here says how large the image was.
+        assert!(!is_cut_off(&vec![0; 64 * SECTOR]));
+        // Not ours.
+        assert!(!is_cut_off(&[7; 4 * SECTOR]));
+    }
+
+    #[test]
+    fn a_damaged_directory_is_an_error_not_a_panic() {
+        let s = make_session("20260425T143000_000000000Z", 1_000_000, &[("A", b"x")]);
+        let img = build_iso(&[s], 0);
+        // Root and session directory, at 20 and 21: the third record of each.
+        for third in [20 * SECTOR + 68, 21 * SECTOR + 68] {
+            for (offset, value) in [(0, 1), (0, 33), (0, 255), (32, 255)] {
+                let mut bad = img.clone();
+                bad[third + offset] = value;
+                assert!(parse_iso(&bad, 0).is_err(), "{third}+{offset}={value}");
+            }
+        }
     }
 
     #[test]

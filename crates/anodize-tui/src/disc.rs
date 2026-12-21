@@ -5,12 +5,14 @@ use std::sync::mpsc::Receiver;
 
 use anodize_config::state::SessionState;
 
-use crate::media::SessionEntry;
+use crate::media::{BadTrack, SessionEntry};
 
 /// Disc / session management state.
 pub struct DiscContext {
     pub optical_dev: Option<PathBuf>,
     pub prior_sessions: Vec<SessionEntry>,
+    /// Tracks whose session is missing from `prior_sessions`.
+    pub bad_tracks: Vec<BadTrack>,
     pub sessions_remaining: Option<u16>,
     pub session_state: Option<SessionState>,
     /// Background disc scan result channel.  `Some` while a scan thread is
@@ -33,11 +35,18 @@ impl DiscContext {
         Self {
             optical_dev: None,
             prior_sessions: Vec::new(),
+            bad_tracks: Vec::new(),
             sessions_remaining: None,
             session_state: None,
             disc_scan_rx: None,
             disc_error: None,
         }
+    }
+
+    /// The newest session cannot be read, so `prior_sessions` and
+    /// `session_state` may be out of date. No operation may use them.
+    pub fn newest_lost(&self) -> bool {
+        crate::media::lost_newest(&self.bad_tracks).next().is_some()
     }
 }
 

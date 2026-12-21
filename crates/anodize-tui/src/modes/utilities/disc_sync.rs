@@ -18,6 +18,17 @@ use ratatui::{
 
 use crate::media::{BurnProgress, SessionEntry};
 
+/// Without its newest session, a disc cannot be compared with another one.
+fn refuse_lost_newest(which: &str, scan: &crate::media::DiscScan) -> Result<(), String> {
+    match crate::media::lost_newest(&scan.bad_tracks).next() {
+        Some(bad) => Err(format!(
+            "The newest session on the {which} disc cannot be read (track {}: {})",
+            bad.number, bad.reason
+        )),
+        None => Ok(()),
+    }
+}
+
 // ── FSM ─────────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,6 +101,7 @@ impl DiscSyncState {
     pub fn do_scan_source(&mut self, dev: &std::path::Path) -> Result<(), String> {
         let scan = crate::media::scan_disc(dev)?;
 
+        refuse_lost_newest("master", &scan)?;
         if scan.sessions.is_empty() {
             return Err("Master disc has no sessions".into());
         }
@@ -109,6 +121,8 @@ impl DiscSyncState {
     /// Scan the target (backup) disc and validate pairing against the master.
     pub fn do_scan_target(&mut self, dev: &std::path::Path) -> Result<(), String> {
         let scan = crate::media::scan_disc(dev)?;
+
+        refuse_lost_newest("backup", &scan)?;
 
         // Reject blank discs — use MigrateDisc instead.
         if scan.sessions.is_empty() {

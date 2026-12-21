@@ -160,6 +160,11 @@ impl SetupMode {
             }
             SetupPhase::WaitDisc => {
                 let disc_info = match &app.disc.optical_dev {
+                    Some(dev) if app.disc.newest_lost() => format!(
+                        "  Disc in {}: {} session(s) can be read, but not the newest",
+                        dev.display(),
+                        app.disc.prior_sessions.len()
+                    ),
                     Some(dev) => {
                         let cap = app
                             .disc
@@ -188,8 +193,16 @@ impl SetupMode {
                     );
                     lines.push(String::new());
                     lines.push("  [Ctrl+C]  Quit".into());
+                } else if app.disc.optical_dev.is_some() && app.disc.newest_lost() {
+                    lines.extend(newest_lost_lines(app));
                 } else {
                     if app.disc.optical_dev.is_some() {
+                        if !app.disc.bad_tracks.is_empty() {
+                            lines.push(String::new());
+                        }
+                        for bad in &app.disc.bad_tracks {
+                            lines.push(format!("  Note: {}", bad.describe()));
+                        }
                         lines.push(String::new());
                         lines.push("  [1]  Confirm disc and select operation".into());
                     }
@@ -211,6 +224,34 @@ impl SetupMode {
             .scroll((app.content_scroll, 0));
         frame.render_widget(para, area);
     }
+}
+
+/// Why setup stops at a disc whose newest session cannot be read.
+fn newest_lost_lines(app: &crate::app::App) -> Vec<String> {
+    let mut lines = vec![
+        String::new(),
+        "  STOP: THE NEWEST SESSION CANNOT BE READ".into(),
+        String::new(),
+    ];
+    for bad in crate::media::lost_newest(&app.disc.bad_tracks) {
+        lines.push(format!("  Track {}: {}", bad.number, bad.reason));
+    }
+    lines.extend([
+        String::new(),
+        "  The latest revocation, certificate or change of shares may be in it.".into(),
+        "  Without it, this program would go on from an older state.".into(),
+        String::new(),
+        "  Try, in this order (the disc is read again all the time):".into(),
+        "    1. Clean the disc.".into(),
+        "    2. Use another drive.".into(),
+        "    3. Use the backup disc.".into(),
+        String::new(),
+    ]);
+    if !app.disc.prior_sessions.is_empty() {
+        lines.push("  [c]  None of that helps: go on without it (asks first)".into());
+    }
+    lines.push("  [Ctrl+C]  Quit".into());
+    lines
 }
 
 impl Component for SetupMode {
@@ -236,6 +277,9 @@ impl Component for SetupMode {
             SetupPhase::WaitDisc => {
                 if key.code == KeyCode::Char('1') {
                     return Action::ConfirmDisc;
+                }
+                if key.code == KeyCode::Char('c') {
+                    return Action::GiveUpNewestSession;
                 }
             }
         }

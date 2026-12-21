@@ -169,6 +169,10 @@ pub struct Faults {
     pub stale_disc_info: u32,
     /// Number of TEST UNIT READY polls answered "becoming ready".
     pub busy_polls: u32,
+    /// Closed tracks that give a read error, counting from 0, as if scratched.
+    pub scratched: Vec<usize>,
+    /// READ TRACK INFORMATION fails for this track, counting from 0.
+    pub unlocatable: Option<usize>,
     /// Report the last *closed* track as the last track, as cdemu does.
     pub last_track_excludes_open: bool,
 }
@@ -203,6 +207,7 @@ pub fn lookup(path: &Path) -> Option<Drive> {
 type Sense = (u8, u8, u8);
 const NOT_READY_BECOMING: Sense = (0x02, 0x04, 0x01);
 const NO_MEDIUM: Sense = (0x02, 0x3A, 0x00);
+const READ_ERROR: Sense = (0x03, 0x11, 0x00);
 const WRITE_ERROR: Sense = (0x03, 0x0C, 0x00);
 const BAD_OPCODE: Sense = (0x05, 0x20, 0x00);
 const LBA_OUT_OF_RANGE: Sense = (0x05, 0x21, 0x00);
@@ -321,11 +326,22 @@ impl State {
                 if cdb[1] & 0x03 != 1 {
                     return Err(BAD_FIELD);
                 }
+                if faults.unlocatable == Some(cdb[5] as usize - 1) {
+                    return Err(READ_ERROR);
+                }
                 Ok(reply(buf, &track_info(disc, be32(&cdb[2..6]))?))
             }
             (0x28, Xfer::In(buf)) => {
                 let n = u16::from_be_bytes([cdb[7], cdb[8]]) as usize;
                 assert_eq!(buf.len(), n * SECTOR, "READ(10) length mismatch");
+                let scratched = |i: &usize| {
+                    disc.tracks.get(*i).is_some_and(|t| {
+                        (t.start..t.start + t.sectors()).contains(&be32(&cdb[2..6]))
+                    })
+                };
+                if faults.scratched.iter().any(scratched) {
+                    return Err(READ_ERROR);
+                }
                 if disc.read(be32(&cdb[2..6]), buf) {
                     Ok(buf.len())
                 } else if be32(&cdb[2..6]) < disc.nwa() {
@@ -453,7 +469,9 @@ fn track_info(disc: &Disc, track: u32) -> Result<[u8; 36], Sense> {
 mod tests {
     use super::*;
     use crate::media::sgdev::SgDev;
-    use crate::media::{mmc, scan_disc, write_session, BurnProgress, IsoFile, SessionEntry};
+    use crate::media::{
+        mmc, scan_disc, write_session, BadTrackKind, BurnProgress, IsoFile, SessionEntry,
+    };
     use std::sync::mpsc;
     use std::time::SystemTime;
 
@@ -614,6 +632,107 @@ mod tests {
         let prior = scan_disc(&path).unwrap().sessions;
         burn(&path, &prior, session(1, &[("B", b"b")]), false).unwrap();
         assert_eq!(scan_disc(&path).unwrap().sessions.len(), 2);
+    }
+
+    /// Burn `n` sessions, each knowing all earlier ones.
+    fn burn_sessions(path: &Path, n: u32) {
+        for i in 0..n {
+            let prior = scan_disc(path).unwrap().sessions;
+            burn(path, &prior, session(i, &[("A", b"a")]), false).unwrap();
+        }
+    }
+
+    /// Number and kind of every bad track, and the number of sessions read.
+    fn bad_tracks(path: &Path) -> (Vec<(u8, BadTrackKind)>, usize) {
+        let scan = scan_disc(path).unwrap();
+        let bad = scan.bad_tracks.iter().map(|b| (b.number, b.kind)).collect();
+        (bad, scan.sessions.len())
+    }
+
+    fn scratch(d: &Drive, tracks: &[usize]) {
+        d.set_faults(Faults {
+            scratched: tracks.to_vec(),
+            ..Default::default()
+        });
+    }
+
+    #[test]
+    fn a_later_track_makes_up_for_a_bad_one() {
+        for (name, profile) in [("rep-bdr", PROFILE_BD_R), ("rep-cdr", PROFILE_CD_R)] {
+            let (path, d) = drive(name, profile);
+            burn_sessions(&path, 4);
+            assert_eq!(bad_tracks(&path), (vec![], 4));
+            scratch(&d, &[0, 2]);
+            let bad = vec![(1, BadTrackKind::Repeated), (3, BadTrackKind::Repeated)];
+            assert_eq!(bad_tracks(&path), (bad, 4), "{name}");
+            scratch(&d, &[1, 2]);
+            let bad = vec![(2, BadTrackKind::Repeated), (3, BadTrackKind::Repeated)];
+            assert_eq!(bad_tracks(&path), (bad, 4), "{name}");
+        }
+    }
+
+    #[test]
+    fn the_newest_tracks_have_no_later_one() {
+        let (path, d) = drive("newest", PROFILE_BD_R);
+        burn_sessions(&path, 4);
+        scratch(&d, &[2, 3]);
+        let bad = vec![(3, BadTrackKind::Newest), (4, BadTrackKind::Newest)];
+        assert_eq!(bad_tracks(&path), (bad, 2));
+        assert_eq!(scan_disc(&path).unwrap().sessions_remaining, 251);
+
+        // What v0.1.0 and later did: go on without a word.
+        burn_sessions(&path, 1);
+        let bad = vec![
+            (3, BadTrackKind::NotRepeated),
+            (4, BadTrackKind::NotRepeated),
+        ];
+        assert_eq!(bad_tracks(&path).0, bad);
+    }
+
+    #[test]
+    fn a_track_the_drive_cannot_locate_does_not_end_the_scan() {
+        let (path, d) = drive("unlocatable", PROFILE_BD_R);
+        burn_sessions(&path, 3);
+        for (i, kind) in [(1, BadTrackKind::Repeated), (2, BadTrackKind::Newest)] {
+            d.set_faults(Faults {
+                unlocatable: Some(i),
+                ..Default::default()
+            });
+            assert_eq!(bad_tracks(&path).0, [(i as u8 + 1, kind)]);
+        }
+    }
+
+    #[test]
+    fn a_burn_that_was_cut_off_is_told_from_a_scratch() {
+        for (name, profile, chunks) in [
+            ("cut-1", PROFILE_BD_R, 1),
+            ("cut-4", PROFILE_BD_R, 4),
+            ("cut-cd", PROFILE_CD_R, 1),
+        ] {
+            let (path, d) = drive(name, profile);
+            burn_sessions(&path, 1);
+            d.set_faults(Faults {
+                fail_writes_after: Some(chunks),
+                ..Default::default()
+            });
+            let prior = scan_disc(&path).unwrap().sessions;
+            let big = [7; 700_000];
+            burn(&path, &prior, session(1, &[("B", &big)]), false).unwrap_err();
+            d.set_faults(Faults::default());
+            let bad = vec![(2, BadTrackKind::CutOff)];
+            assert_eq!(bad_tracks(&path), (bad.clone(), 1), "{name}: still open");
+
+            // The next burn closes it first, and may fail right after.
+            let sg = SgDev::open(&path).unwrap();
+            mmc::close_track_session(&sg, mmc::CloseTarget::Track).unwrap();
+            mmc::close_track_session(&sg, mmc::CloseTarget::Session).unwrap();
+            assert_eq!(bad_tracks(&path), (bad, 1), "{name}: closed");
+
+            // It does not hide that the track before it is scratched.
+            scratch(&d, &[0]);
+            let bad = vec![(1, BadTrackKind::Newest), (2, BadTrackKind::CutOff)];
+            assert_eq!(bad_tracks(&path), (bad, 0), "{name}: scratched");
+        }
     }
 
     #[test]

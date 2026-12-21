@@ -634,10 +634,36 @@ fn superset_session(prior_sessions: &[SessionEntry], mut session: SessionEntry) 
     session
 }
 
-/// Assemble the intent session: continue the audit-log chain from the most
-/// recent prior session (or create a fresh chain for the first operation on a
-/// blank disc), append the intent event, and bundle the full log as
-/// `AUDIT.LOG`.  No disc I/O — unit-testable against a tmpdir.
+/// Put the audit log in staging: the one from the most recent prior session, or
+/// a fresh chain for the first operation on a blank disc.
+fn open_audit_log(
+    staging: &std::path::Path,
+    profile_bytes: &[u8],
+    prior_sessions: &[SessionEntry],
+) -> Result<AuditLog, Abort> {
+    std::fs::create_dir_all(staging)
+        .map_err(|e| Abort::new(format!("Cannot create staging dir: {e}")))?;
+    let log_path = staging.join("audit.log");
+
+    if let Some(prior_bytes) = crate::helpers::load_audit_log_from_sessions(prior_sessions) {
+        // Continue the existing chain: write prior bytes to staging so
+        // AuditLog::open can verify every link before we append.
+        std::fs::write(&log_path, &prior_bytes)
+            .map_err(|e| Abort::new(format!("Cannot seed audit log from prior session: {e}")))?;
+        AuditLog::open(&log_path)
+            .map_err(|e| Abort::new(format!("Prior audit log verification failed: {e}")))
+    } else {
+        // First operation on this disc (InitRoot) — create fresh chain
+        // anchored to SHA-256(profile.toml).
+        let genesis = genesis_hash(profile_bytes);
+        AuditLog::create(&log_path, &genesis)
+            .map_err(|e| Abort::new(format!("Audit log create failed: {e}")))
+    }
+}
+
+/// Assemble the intent session: continue the audit log, append the intent
+/// event, and bundle the full log as `AUDIT.LOG`.  No disc I/O — unit-testable
+/// against a tmpdir.
 fn assemble_intent_session(
     staging: &std::path::Path,
     profile_bytes: &[u8],
@@ -645,27 +671,8 @@ fn assemble_intent_session(
     event: &IntentEvent,
     prior_sessions: &[SessionEntry],
 ) -> Result<SessionEntry, Abort> {
-    std::fs::create_dir_all(staging)
-        .map_err(|e| Abort::new(format!("Cannot create staging dir: {e}")))?;
     let log_path = staging.join("audit.log");
-
-    let mut log = if let Some(prior_bytes) =
-        crate::helpers::load_audit_log_from_sessions(prior_sessions)
-    {
-        // Continue the existing chain: write prior bytes to staging so
-        // AuditLog::open can verify every link before we append.
-        std::fs::write(&log_path, &prior_bytes)
-            .map_err(|e| Abort::new(format!("Cannot seed audit log from prior session: {e}")))?;
-        AuditLog::open(&log_path)
-            .map_err(|e| Abort::new(format!("Prior audit log verification failed: {e}")))?
-    } else {
-        // First operation on this disc (InitRoot) — create fresh chain
-        // anchored to SHA-256(profile.toml).
-        let genesis = genesis_hash(profile_bytes);
-        AuditLog::create(&log_path, &genesis)
-            .map_err(|e| Abort::new(format!("Audit log create failed: {e}")))?
-    };
-
+    let mut log = open_audit_log(staging, profile_bytes, prior_sessions)?;
     log.append(&event.name, event.data.clone())
         .map_err(|e| Abort::new(format!("Audit intent append failed: {e}")))?;
     drop(log);
@@ -906,6 +913,30 @@ impl Archive for DiscArchive<'_> {
             actual_names.push(actual);
         }
         Ok(actual_names)
+    }
+
+    fn commit_note(&mut self, event: IntentEvent) -> Result<(), Abort> {
+        self.bridge.log(format!("Committing note: {}", event.name));
+        drop(open_audit_log(
+            &self.staging,
+            &self.profile_bytes,
+            &self.prior_sessions,
+        )?);
+        // An empty delta still anchors STATE.JSON to the new end of the log.
+        let session = assemble_record_session(
+            &self.staging,
+            self.timestamp,
+            self.base_state.as_ref(),
+            &RecordSession::single(
+                &event.name,
+                event.data,
+                Vec::new(),
+                Some(StateDelta::default()),
+            ),
+        )?;
+        let dir = self.burn(session)?;
+        self.bridge.log(format!("Note committed: {dir}"));
+        Ok(())
     }
 
     fn write_migration(&mut self, files: &[MigrationFile]) -> Result<(), Abort> {

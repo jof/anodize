@@ -15,6 +15,7 @@ pub fn crl_shuttle_filename(crl_number: u64) -> String {
     format!("root-crl-{crl_number:03}.crl")
 }
 
+pub mod give_up_sessions;
 pub mod init_root;
 pub mod issue_crl;
 pub mod key_backup;

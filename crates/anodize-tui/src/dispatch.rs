@@ -130,6 +130,7 @@ impl App {
                         HwState::Present(format!("{} ({cap_summary})", dev.display()));
                     if !need_blank {
                         self.disc.prior_sessions = scan.sessions;
+                        self.disc.bad_tracks = scan.bad_tracks;
                         self.disc.session_state =
                             load_session_state_from_sessions(&self.disc.prior_sessions);
                         if let Some(ref state) = self.disc.session_state {
@@ -166,6 +167,8 @@ impl App {
                             "Blank disc in {} ({cap_summary}). Press [1] to write.",
                             dev.display()
                         )
+                    } else if self.disc.disc_error.is_none() && self.disc.newest_lost() {
+                        "Stopped: the newest session on this disc cannot be read.".into()
                     } else if n == 0 {
                         format!(
                             "Blank disc in {} ({cap_summary}). \

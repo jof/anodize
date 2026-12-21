@@ -46,6 +46,8 @@ pub enum Action {
     SetupComplete,
     SelectOperation(Operation),
     ConfirmDisc,
+    /// Go on although the newest session cannot be read.
+    GiveUpNewestSession,
     // Utilities sub-screens (1=SystemInfo, 2=AuditLog, 3=HsmInventory, 4=DiscInspector)
     UtilScreen(u8),
 }

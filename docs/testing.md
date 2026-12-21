@@ -37,7 +37,8 @@ cut would. `Rig::with_yubihsms(&["0011112222"])` uses the production HSM backend
 It is write-once: it only writes at the next writable address, never the same
 sector twice, and refuses unknown commands, reads of unrecorded sectors and any
 write to a finalized disc. `drive.set_faults(…)` makes writes
-fail part-way, the disc information lag behind, or the drive stay busy.
+fail part-way, tracks unreadable, the disc information lag behind, or the drive
+stay busy.
 
 ## Which test to add
 

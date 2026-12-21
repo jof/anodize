@@ -24,6 +24,7 @@ The Disc Validator answers three questions:
 | Check | Severity | Description |
 |---|---|---|
 | `disc.finalization` | PASS/ERROR | Disc must be appendable (not finalized) |
+| `disc.track[N]` | WARN/ERROR | Track N cannot be read. WARN if its burn was cut off |
 | `session.count` | PASS/ERROR | At least one session must exist |
 | `session.continuity[N→M]` | PASS/ERROR | Each session's directory listing is a superset of the prior |
 | `session.root_cert[N→M]` | ERROR | `root_cert_sha256` must not change between sessions |
@@ -33,6 +34,10 @@ The Disc Validator answers three questions:
 | `audit.superset[N→M]` | PASS/ERROR | Later session's audit log is a prefix-superset of earlier |
 | `audit.state_hash[N]` | PASS/ERROR | `STATE.JSON` `last_audit_hash` matches actual last record |
 | `state.rekey_unfinished` | WARN | The last Re-key was neither finished nor undone |
+| `audit.sessions_given_up` | WARN | The CA went on without a session that could not be read |
+
+`disc.track` is only checked in the TUI. The standalone tool reads directories,
+not tracks.
 
 ### Online (HSM cross-check)
 
