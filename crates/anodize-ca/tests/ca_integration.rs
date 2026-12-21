@@ -1,7 +1,8 @@
-use std::{env, fs, path::PathBuf, process::Command, time::SystemTime};
+use std::time::SystemTime;
 
 use anodize_ca::{build_root_cert, issue_crl, sign_intermediate_csr, CaError, P384HsmSigner};
 use anodize_hsm::{Hsm, HsmActor, KeySpec, Pkcs11Hsm};
+use anodize_testkit::softhsm;
 use der::{Decode, Encode};
 use x509_cert::serial_number::SerialNumber;
 
@@ -10,62 +11,13 @@ fn test_rng() -> getrandom::rand_core::UnwrapErr<getrandom::SysRng> {
     getrandom::rand_core::UnwrapErr(getrandom::SysRng)
 }
 
-fn softhsm_env() -> Option<PathBuf> {
-    let module = env::var("SOFTHSM2_MODULE").ok()?;
-    Some(PathBuf::from(module))
-}
-
-fn init_test_token(label: &str) -> PathBuf {
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let workspace_root = manifest_dir.parent().unwrap().parent().unwrap();
-
-    let token_dir = workspace_root.join("target/test-softhsm/tokens");
-    let conf_path = workspace_root.join("target/test-softhsm/softhsm2.conf");
-
-    fs::create_dir_all(&token_dir).unwrap();
-
-    let template =
-        fs::read_to_string(workspace_root.join("tests/softhsm-fixtures/softhsm2.conf.template"))
-            .unwrap();
-    let conf_content = template.replace("$TOKEN_DIR", token_dir.to_str().unwrap());
-    fs::write(&conf_path, conf_content).unwrap();
-
-    let _ = fs::remove_dir_all(&token_dir);
-    fs::create_dir_all(&token_dir).unwrap();
-
-    let status = Command::new("softhsm2-util")
-        .args([
-            "--init-token",
-            "--free",
-            "--label",
-            label,
-            "--pin",
-            "1234",
-            "--so-pin",
-            "12345678",
-        ])
-        .env("SOFTHSM2_CONF", &conf_path)
-        .status()
-        .expect("softhsm2-util not found — install softhsm2");
-    assert!(status.success(), "softhsm2-util --init-token failed");
-
-    // Tell libsofthsm2.so in THIS process where the token directory lives.
-    env::set_var("SOFTHSM2_CONF", &conf_path);
-
-    conf_path
-}
-
 #[test]
 fn build_root_cert_roundtrip() {
-    let module = match softhsm_env() {
-        Some(m) => m,
-        None => {
-            eprintln!("SKIP: SOFTHSM2_MODULE not set");
-            return;
-        }
+    let Some(module) = softhsm::module() else {
+        return;
     };
 
-    init_test_token("ca-root-test");
+    softhsm::init_test_token("ca-root-test");
     let mut hsm = Pkcs11Hsm::new(&module, "ca-root-test").expect("open session");
     let pin = secrecy::SecretString::from("1234");
     hsm.login(&pin).expect("login");
@@ -101,18 +53,14 @@ fn build_root_cert_roundtrip() {
 
 #[test]
 fn sign_csr_happy_path() {
-    let module = match softhsm_env() {
-        Some(m) => m,
-        None => {
-            eprintln!("SKIP: SOFTHSM2_MODULE not set");
-            return;
-        }
+    let Some(module) = softhsm::module() else {
+        return;
     };
 
     // One token, one session — generate both keypairs before splitting into two signers.
     // This avoids the SoftHSM2 stale-slot problem that occurs when a second init_test_token
     // call rm-rf's and recreates the token directory while the first session is still open.
-    init_test_token("ca-sign-test");
+    softhsm::init_test_token("ca-sign-test");
     let hsm = Pkcs11Hsm::new(&module, "ca-sign-test").expect("open session");
     let mut actor = HsmActor::spawn(Box::new(hsm));
     let pin = secrecy::SecretString::from("1234");
@@ -173,15 +121,11 @@ fn sign_csr_happy_path() {
 
 #[test]
 fn csr_with_extra_extension_rejected() {
-    let module = match softhsm_env() {
-        Some(m) => m,
-        None => {
-            eprintln!("SKIP: SOFTHSM2_MODULE not set");
-            return;
-        }
+    let Some(module) = softhsm::module() else {
+        return;
     };
 
-    init_test_token("ca-reject-test");
+    softhsm::init_test_token("ca-reject-test");
     let hsm = Pkcs11Hsm::new(&module, "ca-reject-test").expect("open session");
     let mut actor = HsmActor::spawn(Box::new(hsm));
     let pin = secrecy::SecretString::from("1234");
@@ -232,15 +176,11 @@ fn csr_with_extra_extension_rejected() {
 
 #[test]
 fn issue_crl_encodes_revoked_serials() {
-    let module = match softhsm_env() {
-        Some(m) => m,
-        None => {
-            eprintln!("SKIP: SOFTHSM2_MODULE not set");
-            return;
-        }
+    let Some(module) = softhsm::module() else {
+        return;
     };
 
-    init_test_token("ca-crl-test");
+    softhsm::init_test_token("ca-crl-test");
     let mut hsm = Pkcs11Hsm::new(&module, "ca-crl-test").expect("open session");
     let pin = secrecy::SecretString::from("1234");
     hsm.login(&pin).expect("login");
@@ -304,15 +244,11 @@ fn issue_crl_encodes_revoked_serials() {
 
 #[test]
 fn issue_crl_extensions_present() {
-    let module = match softhsm_env() {
-        Some(m) => m,
-        None => {
-            eprintln!("SKIP: SOFTHSM2_MODULE not set");
-            return;
-        }
+    let Some(module) = softhsm::module() else {
+        return;
     };
 
-    init_test_token("ca-crl-ext-test");
+    softhsm::init_test_token("ca-crl-ext-test");
     let mut hsm = Pkcs11Hsm::new(&module, "ca-crl-ext-test").expect("open session");
     let pin = secrecy::SecretString::from("1234");
     hsm.login(&pin).expect("login");
@@ -363,15 +299,11 @@ fn issue_crl_extensions_present() {
 /// A P-256/SHA-256 CSR should be accepted by sign_intermediate_csr.
 #[test]
 fn sign_csr_p256_sha256_accepted() {
-    let module = match softhsm_env() {
-        Some(m) => m,
-        None => {
-            eprintln!("SKIP: SOFTHSM2_MODULE not set");
-            return;
-        }
+    let Some(module) = softhsm::module() else {
+        return;
     };
 
-    init_test_token("ca-p256-test");
+    softhsm::init_test_token("ca-p256-test");
     let hsm = Pkcs11Hsm::new(&module, "ca-p256-test").expect("open session");
     let mut actor = HsmActor::spawn(Box::new(hsm));
     let pin = secrecy::SecretString::from("1234");
@@ -454,15 +386,11 @@ fn build_p256_csr_der(subject_str: &str) -> Vec<u8> {
 /// for `ecparam -name secp384r1`) should be accepted.
 #[test]
 fn sign_csr_p384_sha256_accepted() {
-    let module = match softhsm_env() {
-        Some(m) => m,
-        None => {
-            eprintln!("SKIP: SOFTHSM2_MODULE not set");
-            return;
-        }
+    let Some(module) = softhsm::module() else {
+        return;
     };
 
-    init_test_token("ca-p384sha256-test");
+    softhsm::init_test_token("ca-p384sha256-test");
     let hsm = Pkcs11Hsm::new(&module, "ca-p384sha256-test").expect("open session");
     let mut actor = HsmActor::spawn(Box::new(hsm));
     let pin = secrecy::SecretString::from("1234");
@@ -544,15 +472,11 @@ fn build_p384_sha256_csr_der(subject_str: &str) -> Vec<u8> {
 /// A P-256 key signed with SHA-384 should be accepted.
 #[test]
 fn sign_csr_p256_sha384_accepted() {
-    let module = match softhsm_env() {
-        Some(m) => m,
-        None => {
-            eprintln!("SKIP: SOFTHSM2_MODULE not set");
-            return;
-        }
+    let Some(module) = softhsm::module() else {
+        return;
     };
 
-    init_test_token("ca-p256sha384-test");
+    softhsm::init_test_token("ca-p256sha384-test");
     let hsm = Pkcs11Hsm::new(&module, "ca-p256sha384-test").expect("open session");
     let mut actor = HsmActor::spawn(Box::new(hsm));
     let pin = secrecy::SecretString::from("1234");
@@ -591,15 +515,11 @@ fn sign_csr_p256_sha384_accepted() {
 /// A P-384 key signed with SHA-512 should be accepted.
 #[test]
 fn sign_csr_p384_sha512_accepted() {
-    let module = match softhsm_env() {
-        Some(m) => m,
-        None => {
-            eprintln!("SKIP: SOFTHSM2_MODULE not set");
-            return;
-        }
+    let Some(module) = softhsm::module() else {
+        return;
     };
 
-    init_test_token("ca-p384sha512-test");
+    softhsm::init_test_token("ca-p384sha512-test");
     let hsm = Pkcs11Hsm::new(&module, "ca-p384sha512-test").expect("open session");
     let mut actor = HsmActor::spawn(Box::new(hsm));
     let pin = secrecy::SecretString::from("1234");
@@ -638,15 +558,11 @@ fn sign_csr_p384_sha512_accepted() {
 /// A CSR with an unsupported signature algorithm OID should be rejected.
 #[test]
 fn sign_csr_unsupported_algorithm_rejected() {
-    let module = match softhsm_env() {
-        Some(m) => m,
-        None => {
-            eprintln!("SKIP: SOFTHSM2_MODULE not set");
-            return;
-        }
+    let Some(module) = softhsm::module() else {
+        return;
     };
 
-    init_test_token("ca-unsup-alg-test");
+    softhsm::init_test_token("ca-unsup-alg-test");
     let hsm = Pkcs11Hsm::new(&module, "ca-unsup-alg-test").expect("open session");
     let mut actor = HsmActor::spawn(Box::new(hsm));
     let pin = secrecy::SecretString::from("1234");
@@ -805,15 +721,11 @@ fn build_csr_with_bogus_alg(subject_str: &str) -> Vec<u8> {
 /// An RSA-2048 key signed with SHA-256 should be accepted.
 #[test]
 fn sign_csr_rsa_sha256_accepted() {
-    let module = match softhsm_env() {
-        Some(m) => m,
-        None => {
-            eprintln!("SKIP: SOFTHSM2_MODULE not set");
-            return;
-        }
+    let Some(module) = softhsm::module() else {
+        return;
     };
 
-    init_test_token("ca-rsa256-test");
+    softhsm::init_test_token("ca-rsa256-test");
     let hsm = Pkcs11Hsm::new(&module, "ca-rsa256-test").expect("open session");
     let mut actor = HsmActor::spawn(Box::new(hsm));
     let pin = secrecy::SecretString::from("1234");
@@ -849,15 +761,11 @@ fn sign_csr_rsa_sha256_accepted() {
 /// An RSA-2048 key signed with SHA-384 should be accepted.
 #[test]
 fn sign_csr_rsa_sha384_accepted() {
-    let module = match softhsm_env() {
-        Some(m) => m,
-        None => {
-            eprintln!("SKIP: SOFTHSM2_MODULE not set");
-            return;
-        }
+    let Some(module) = softhsm::module() else {
+        return;
     };
 
-    init_test_token("ca-rsa384-test");
+    softhsm::init_test_token("ca-rsa384-test");
     let hsm = Pkcs11Hsm::new(&module, "ca-rsa384-test").expect("open session");
     let mut actor = HsmActor::spawn(Box::new(hsm));
     let pin = secrecy::SecretString::from("1234");
@@ -893,15 +801,11 @@ fn sign_csr_rsa_sha384_accepted() {
 /// An RSA-2048 key signed with SHA-512 should be accepted.
 #[test]
 fn sign_csr_rsa_sha512_accepted() {
-    let module = match softhsm_env() {
-        Some(m) => m,
-        None => {
-            eprintln!("SKIP: SOFTHSM2_MODULE not set");
-            return;
-        }
+    let Some(module) = softhsm::module() else {
+        return;
     };
 
-    init_test_token("ca-rsa512-test");
+    softhsm::init_test_token("ca-rsa512-test");
     let hsm = Pkcs11Hsm::new(&module, "ca-rsa512-test").expect("open session");
     let mut actor = HsmActor::spawn(Box::new(hsm));
     let pin = secrecy::SecretString::from("1234");
@@ -937,15 +841,11 @@ fn sign_csr_rsa_sha512_accepted() {
 /// An Ed25519 key should be accepted.
 #[test]
 fn sign_csr_ed25519_accepted() {
-    let module = match softhsm_env() {
-        Some(m) => m,
-        None => {
-            eprintln!("SKIP: SOFTHSM2_MODULE not set");
-            return;
-        }
+    let Some(module) = softhsm::module() else {
+        return;
     };
 
-    init_test_token("ca-ed25519-test");
+    softhsm::init_test_token("ca-ed25519-test");
     let hsm = Pkcs11Hsm::new(&module, "ca-ed25519-test").expect("open session");
     let mut actor = HsmActor::spawn(Box::new(hsm));
     let pin = secrecy::SecretString::from("1234");
@@ -1163,15 +1063,11 @@ use std::str::FromStr;
 
 #[test]
 fn verify_root_self_signed_pass() {
-    let module = match softhsm_env() {
-        Some(m) => m,
-        None => {
-            eprintln!("SKIP: SOFTHSM2_MODULE not set");
-            return;
-        }
+    let Some(module) = softhsm::module() else {
+        return;
     };
 
-    init_test_token("ca-verify-root");
+    softhsm::init_test_token("ca-verify-root");
     let hsm = Pkcs11Hsm::new(&module, "ca-verify-root").expect("open session");
     let mut actor = HsmActor::spawn(Box::new(hsm));
     let pin = secrecy::SecretString::from("1234");
@@ -1187,15 +1083,11 @@ fn verify_root_self_signed_pass() {
 
 #[test]
 fn verify_intermediate_chains_to_root() {
-    let module = match softhsm_env() {
-        Some(m) => m,
-        None => {
-            eprintln!("SKIP: SOFTHSM2_MODULE not set");
-            return;
-        }
+    let Some(module) = softhsm::module() else {
+        return;
     };
 
-    init_test_token("ca-verify-chain");
+    softhsm::init_test_token("ca-verify-chain");
     let hsm = Pkcs11Hsm::new(&module, "ca-verify-chain").expect("open session");
     let mut actor = HsmActor::spawn(Box::new(hsm));
     let pin = secrecy::SecretString::from("1234");
@@ -1238,15 +1130,11 @@ fn verify_intermediate_chains_to_root() {
 
 #[test]
 fn verify_crl_signature_and_number() {
-    let module = match softhsm_env() {
-        Some(m) => m,
-        None => {
-            eprintln!("SKIP: SOFTHSM2_MODULE not set");
-            return;
-        }
+    let Some(module) = softhsm::module() else {
+        return;
     };
 
-    init_test_token("ca-verify-crl");
+    softhsm::init_test_token("ca-verify-crl");
     let hsm = Pkcs11Hsm::new(&module, "ca-verify-crl").expect("open session");
     let mut actor = HsmActor::spawn(Box::new(hsm));
     let pin = secrecy::SecretString::from("1234");

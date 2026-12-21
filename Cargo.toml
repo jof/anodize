@@ -7,6 +7,7 @@ members = [
     "crates/anodize-sss",
     "crates/anodize-tui",
     "crates/anodize-shuttle",
+    "crates/anodize-testkit",
 ]
 resolver = "2"
 

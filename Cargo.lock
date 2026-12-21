@@ -57,6 +57,7 @@ name = "anodize-ca"
 version = "0.1.0"
 dependencies = [
  "anodize-hsm",
+ "anodize-testkit",
  "anyhow",
  "der",
  "ed25519-dalek",
@@ -90,6 +91,7 @@ name = "anodize-hsm"
 version = "0.1.0"
 dependencies = [
  "anodize-config",
+ "anodize-testkit",
  "anyhow",
  "cryptoki",
  "getrandom 0.4.3",
@@ -132,6 +134,10 @@ dependencies = [
  "thiserror 2.0.20",
  "zeroize",
 ]
+
+[[package]]
+name = "anodize-testkit"
+version = "0.1.0"
 
 [[package]]
 name = "anodize-tui"

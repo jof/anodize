@@ -34,7 +34,7 @@ make ssh-dev               # SSH into running dev VM
 ls dev-disc/test-bdr.img
 ```
 
-`--test-threads=1` is used in `make test` as a safe default. It is required for `anodize-hsm` and `anodize-ca` integration tests because `init_test_token()` uses a shared `target/test-softhsm/` directory (rm-rf + recreate). Pure-logic crates (`anodize-config`, `anodize-audit`) do not need it.
+`--test-threads=1` is used in `make test` as a safe default. It is required for `anodize-hsm` and `anodize-ca` integration tests because `init_test_token()` resets a token store shared by all tests in one binary. Pure-logic crates (`anodize-config`, `anodize-audit`) do not need it.
 
 ### Running a single test
 
@@ -45,13 +45,9 @@ cargo test -p anodize-audit hash_chain_arithmetic   # no flag needed
 
 ### HSM integration tests
 
-Tests in `crates/anodize-hsm/tests/softhsm_basic.rs` and `crates/anodize-ca/tests/ca_integration.rs` require:
+Tests that need SoftHSM2 use the `anodize-testkit` crate (dev-dependency only). `softhsm::module()` finds the library (`SOFTHSM2_MODULE`, then well-known paths), and `softhsm::init_test_token(label)` resets a per-crate token store under `target/test-softhsm/` and sets `SOFTHSM2_CONF`. No environment setup is needed when `softhsm2` is installed from the distro.
 
-```sh
-export SOFTHSM2_MODULE=/usr/lib/softhsm/libsofthsm2.so
-```
-
-Each test calls `init_test_token(label)` which runs `softhsm2-util --init-token` and writes a config from `tests/softhsm-fixtures/softhsm2.conf.template` into `target/test-softhsm/`. If `SOFTHSM2_MODULE` is absent the tests print `SKIP` and return — they do not fail.
+If SoftHSM2 is missing the tests print `SKIP` and pass. Set `ANODIZE_REQUIRE_SOFTHSM=1` (CI does) to make that a failure instead.
 
 ## Architecture
 
@@ -296,7 +292,7 @@ See `docs/ceremony-multisession-test.md` for full methodology.
 Each new function or module gets a test in the same commit that introduces it — not deferred to later. Follow the pattern already established in `anodize-hsm`:
 
 - **Unit tests** (`#[cfg(test)]` mod at the bottom of the source file) for pure logic: parsing, validation, error paths, hash-chain arithmetic.
-- **Integration tests** (`crates/<name>/tests/`) for anything that crosses a crate boundary or talks to SoftHSM2. Mirror the softhsm fixture pattern from `crates/anodize-hsm/tests/softhsm_basic.rs` — `init_test_token(label)` + env-var skip guard.
+- **Integration tests** (`crates/<name>/tests/`) for anything that crosses a crate boundary or talks to SoftHSM2. Use the `anodize-testkit` SoftHSM fixture, as `crates/anodize-hsm/tests/softhsm_basic.rs` does.
 - Negative tests matter here: malformed CSRs, corrupted audit log bytes, wrong PIN, path-len overflow. Add them alongside the happy-path test.
 
 ### Commit cadence

@@ -104,9 +104,8 @@ make test       # cargo test --all -- --test-threads=1
 make lint       # cargo clippy -D warnings
 make fmt        # cargo fmt --check
 
-# HSM tests need env var:
-export SOFTHSM2_MODULE=/usr/lib/softhsm/libsofthsm2.so
-cargo test -p anodize-hsm
+# HSM tests find SoftHSM2 themselves; make them fail rather than skip without it:
+ANODIZE_REQUIRE_SOFTHSM=1 cargo test -p anodize-hsm -- --test-threads=1
 
 # ISO 9660 unit tests (no hardware required):
 cargo test -p anodize-tui iso9660

@@ -1,64 +1,13 @@
-use std::{env, fs, path::PathBuf, process::Command};
-
 use anodize_hsm::{Hsm, HsmActor, KeySpec, Pkcs11Hsm, SignMech};
-
-/// Returns (module_path, conf_path) or skips the test if the env vars aren't set.
-fn softhsm_env() -> Option<(PathBuf, PathBuf)> {
-    let module = env::var("SOFTHSM2_MODULE").ok()?;
-    let conf = env::var("SOFTHSM2_CONF").ok()?;
-    Some((PathBuf::from(module), PathBuf::from(conf)))
-}
-
-/// Initialise a fresh SoftHSM token for testing.
-fn init_test_token(label: &str) -> PathBuf {
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let workspace_root = manifest_dir.parent().unwrap().parent().unwrap();
-
-    let token_dir = workspace_root.join("target/test-softhsm/tokens");
-    let conf_path = workspace_root.join("target/test-softhsm/softhsm2.conf");
-
-    fs::create_dir_all(&token_dir).unwrap();
-
-    let template =
-        fs::read_to_string(workspace_root.join("tests/softhsm-fixtures/softhsm2.conf.template"))
-            .unwrap();
-    let conf_content = template.replace("$TOKEN_DIR", token_dir.to_str().unwrap());
-    fs::write(&conf_path, conf_content).unwrap();
-
-    // Delete and recreate the token dir to ensure a clean slate.
-    let _ = fs::remove_dir_all(&token_dir);
-    fs::create_dir_all(&token_dir).unwrap();
-
-    let status = Command::new("softhsm2-util")
-        .args([
-            "--init-token",
-            "--free",
-            "--label",
-            label,
-            "--pin",
-            "1234",
-            "--so-pin",
-            "12345678",
-        ])
-        .env("SOFTHSM2_CONF", &conf_path)
-        .status()
-        .expect("softhsm2-util not found — install softhsm2");
-    assert!(status.success(), "softhsm2-util --init-token failed");
-
-    conf_path
-}
+use anodize_testkit::softhsm;
 
 #[test]
 fn list_slots_returns_at_least_one() {
-    let (module, _conf) = match softhsm_env() {
-        Some(v) => v,
-        None => {
-            eprintln!("SKIP: SOFTHSM2_MODULE or SOFTHSM2_CONF not set");
-            return;
-        }
+    let Some(module) = softhsm::module() else {
+        return;
     };
 
-    init_test_token("anodize-test");
+    softhsm::init_test_token("anodize-test");
 
     let hsm = Pkcs11Hsm::new(&module, "anodize-test").expect("open session");
     let slots = hsm.list_slots().expect("list_slots failed");
@@ -69,15 +18,11 @@ fn list_slots_returns_at_least_one() {
 
 #[test]
 fn open_session_by_token_label() {
-    let (module, _conf) = match softhsm_env() {
-        Some(v) => v,
-        None => {
-            eprintln!("SKIP: SOFTHSM2_MODULE or SOFTHSM2_CONF not set");
-            return;
-        }
+    let Some(module) = softhsm::module() else {
+        return;
     };
 
-    init_test_token("anodize-test");
+    softhsm::init_test_token("anodize-test");
 
     let hsm =
         Pkcs11Hsm::new(&module, "anodize-test").expect("failed to open session by token label");
@@ -87,15 +32,11 @@ fn open_session_by_token_label() {
 /// End-to-end: generate a P-384 keypair, sign a message, verify the signature.
 #[test]
 fn p384_keygen_sign_verify() {
-    let (module, _conf) = match softhsm_env() {
-        Some(v) => v,
-        None => {
-            eprintln!("SKIP: SOFTHSM2_MODULE or SOFTHSM2_CONF not set");
-            return;
-        }
+    let Some(module) = softhsm::module() else {
+        return;
     };
 
-    init_test_token("anodize-p384");
+    softhsm::init_test_token("anodize-p384");
 
     let mut hsm = Pkcs11Hsm::new(&module, "anodize-p384").expect("open session");
 
@@ -151,15 +92,11 @@ fn hsm_actor_is_send_sync() {
 /// End-to-end through the HsmActor thread boundary.
 #[test]
 fn p384_via_actor() {
-    let (module, _conf) = match softhsm_env() {
-        Some(v) => v,
-        None => {
-            eprintln!("SKIP: SOFTHSM2_MODULE or SOFTHSM2_CONF not set");
-            return;
-        }
+    let Some(module) = softhsm::module() else {
+        return;
     };
 
-    init_test_token("anodize-actor");
+    softhsm::init_test_token("anodize-actor");
 
     let hsm = Pkcs11Hsm::new(&module, "anodize-actor").expect("open session");
     let mut actor = HsmActor::spawn(Box::new(hsm));
@@ -195,15 +132,11 @@ fn p384_via_actor() {
 /// Change PIN on a SoftHSM token, then verify the new PIN works.
 #[test]
 fn change_pin_softhsm() {
-    let (module, _conf) = match softhsm_env() {
-        Some(v) => v,
-        None => {
-            eprintln!("SKIP: SOFTHSM2_MODULE or SOFTHSM2_CONF not set");
-            return;
-        }
+    let Some(module) = softhsm::module() else {
+        return;
     };
 
-    init_test_token("anodize-chpin");
+    softhsm::init_test_token("anodize-chpin");
 
     let mut hsm = Pkcs11Hsm::new(&module, "anodize-chpin").expect("open session");
 
@@ -225,15 +158,11 @@ fn change_pin_softhsm() {
 /// Change PIN through the HsmActor boundary.
 #[test]
 fn change_pin_via_actor() {
-    let (module, _conf) = match softhsm_env() {
-        Some(v) => v,
-        None => {
-            eprintln!("SKIP: SOFTHSM2_MODULE or SOFTHSM2_CONF not set");
-            return;
-        }
+    let Some(module) = softhsm::module() else {
+        return;
     };
 
-    init_test_token("anodize-chpin-actor");
+    softhsm::init_test_token("anodize-chpin-actor");
 
     let hsm = Pkcs11Hsm::new(&module, "anodize-chpin-actor").expect("open session");
     let mut actor = HsmActor::spawn(Box::new(hsm));
@@ -265,17 +194,12 @@ fn hsm_inventory_is_object_safe_and_send() {
 /// SoftHSM inventory returns the initialized token with correct fields.
 #[test]
 fn softhsm_inventory_enumerate() {
-    let (_module, _conf) = match softhsm_env() {
-        Some(v) => v,
-        None => {
-            eprintln!("SKIP: SOFTHSM2_MODULE or SOFTHSM2_CONF not set");
-            return;
-        }
+    let Some(module) = softhsm::module() else {
+        return;
     };
 
-    init_test_token("anodize-inv");
+    softhsm::init_test_token("anodize-inv");
 
-    let module = PathBuf::from(env::var("SOFTHSM2_MODULE").unwrap());
     let backend =
         anodize_hsm::SoftHsmBackend::with_module(module).expect("SoftHsmBackend::with_module");
 
@@ -311,15 +235,11 @@ fn softhsm_inventory_enumerate() {
 /// Change PIN on a specific device via HsmBackup::change_pin_on_device.
 #[test]
 fn change_pin_on_device_via_backup() {
-    let (module, _conf) = match softhsm_env() {
-        Some(v) => v,
-        None => {
-            eprintln!("SKIP: SOFTHSM2_MODULE or SOFTHSM2_CONF not set");
-            return;
-        }
+    let Some(module) = softhsm::module() else {
+        return;
     };
 
-    init_test_token("anodize-chpin-backup");
+    softhsm::init_test_token("anodize-chpin-backup");
 
     let backup = anodize_hsm::Pkcs11BackupImpl::new().expect("Pkcs11BackupImpl::new");
 
@@ -350,15 +270,11 @@ fn change_pin_on_device_via_backup() {
 /// Simulate rollback: change PIN then reverse it, verify original PIN works.
 #[test]
 fn change_pin_on_device_rollback() {
-    let (module, _conf) = match softhsm_env() {
-        Some(v) => v,
-        None => {
-            eprintln!("SKIP: SOFTHSM2_MODULE or SOFTHSM2_CONF not set");
-            return;
-        }
+    let Some(module) = softhsm::module() else {
+        return;
     };
 
-    init_test_token("anodize-chpin-rollback");
+    softhsm::init_test_token("anodize-chpin-rollback");
 
     let backup = anodize_hsm::Pkcs11BackupImpl::new().expect("Pkcs11BackupImpl::new");
     use anodize_hsm::HsmBackup;
@@ -395,15 +311,11 @@ fn change_pin_on_device_rollback() {
 /// change_pin_on_device with wrong old PIN fails cleanly.
 #[test]
 fn change_pin_on_device_wrong_pin_fails() {
-    let (_module, _conf) = match softhsm_env() {
-        Some(v) => v,
-        None => {
-            eprintln!("SKIP: SOFTHSM2_MODULE or SOFTHSM2_CONF not set");
-            return;
-        }
+    let Some(_) = softhsm::module() else {
+        return;
     };
 
-    init_test_token("anodize-chpin-wrongpin");
+    softhsm::init_test_token("anodize-chpin-wrongpin");
 
     let backup = anodize_hsm::Pkcs11BackupImpl::new().expect("Pkcs11BackupImpl::new");
     use anodize_hsm::HsmBackup;
@@ -423,17 +335,12 @@ fn change_pin_on_device_wrong_pin_fails() {
 /// open_session_by_id on SoftHSM uses the token label as device_id.
 #[test]
 fn open_session_by_id_softhsm() {
-    let (_module, _conf) = match softhsm_env() {
-        Some(v) => v,
-        None => {
-            eprintln!("SKIP: SOFTHSM2_MODULE or SOFTHSM2_CONF not set");
-            return;
-        }
+    let Some(module) = softhsm::module() else {
+        return;
     };
 
-    init_test_token("anodize-byid");
+    softhsm::init_test_token("anodize-byid");
 
-    let module = PathBuf::from(env::var("SOFTHSM2_MODULE").unwrap());
     let backend =
         anodize_hsm::SoftHsmBackend::with_module(module).expect("SoftHsmBackend::with_module");
 
@@ -456,17 +363,12 @@ fn open_session_by_id_softhsm() {
 /// open_session_any_recognized finds a fleet member among connected devices.
 #[test]
 fn open_session_any_recognized_softhsm() {
-    let (_module, _conf) = match softhsm_env() {
-        Some(v) => v,
-        None => {
-            eprintln!("SKIP: SOFTHSM2_MODULE or SOFTHSM2_CONF not set");
-            return;
-        }
+    let Some(module) = softhsm::module() else {
+        return;
     };
 
-    init_test_token("anodize-fleet");
+    softhsm::init_test_token("anodize-fleet");
 
-    let module = PathBuf::from(env::var("SOFTHSM2_MODULE").unwrap());
     let backend =
         anodize_hsm::SoftHsmBackend::with_module(module).expect("SoftHsmBackend::with_module");
 
@@ -497,15 +399,11 @@ fn open_session_any_recognized_softhsm() {
 /// change_pin_on_device works through dyn HsmBackup (object safety).
 #[test]
 fn change_pin_on_device_dyn_dispatch() {
-    let (_module, _conf) = match softhsm_env() {
-        Some(v) => v,
-        None => {
-            eprintln!("SKIP: SOFTHSM2_MODULE or SOFTHSM2_CONF not set");
-            return;
-        }
+    let Some(_) = softhsm::module() else {
+        return;
     };
 
-    init_test_token("anodize-chpin-dyn");
+    softhsm::init_test_token("anodize-chpin-dyn");
 
     let backup: Box<dyn anodize_hsm::HsmBackup> =
         anodize_hsm::create_backup(anodize_config::HsmBackendKind::Softhsm).expect("create_backup");
