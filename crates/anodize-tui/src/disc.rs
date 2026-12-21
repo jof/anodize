@@ -5,6 +5,7 @@ use std::sync::mpsc::Receiver;
 
 use anodize_config::state::SessionState;
 
+use crate::helpers::UnusableFile;
 use crate::media::{BadTrack, SessionEntry};
 
 /// Disc / session management state.
@@ -15,6 +16,8 @@ pub struct DiscContext {
     pub bad_tracks: Vec<BadTrack>,
     pub sessions_remaining: Option<u16>,
     pub session_state: Option<SessionState>,
+    /// The newest STATE.JSON or REVOKED.TOML, if it is of no use.
+    pub unusable_file: Option<UnusableFile>,
     /// Background disc scan result channel.  `Some` while a scan thread is
     /// running; the tick handler polls `try_recv` so the TUI stays responsive.
     pub disc_scan_rx: Option<Receiver<DiscScanBatch>>,
@@ -38,15 +41,36 @@ impl DiscContext {
             bad_tracks: Vec::new(),
             sessions_remaining: None,
             session_state: None,
+            unusable_file: None,
             disc_scan_rx: None,
             disc_error: None,
         }
     }
 
     /// The newest session cannot be read, so `prior_sessions` and
-    /// `session_state` may be out of date. No operation may use them.
+    /// `session_state` may be out of date.
     pub fn newest_lost(&self) -> bool {
         crate::media::lost_newest(&self.bad_tracks).next().is_some()
+    }
+
+    /// Why the current state of the CA is not known. If there is a reason, no
+    /// operation may use what was read from the disc.
+    pub fn stop_reason(&self) -> Option<String> {
+        if self.newest_lost() {
+            return Some("the newest session on the disc cannot be read".into());
+        }
+        let file = self.unusable_file.as_ref()?.file;
+        Some(format!("{file} on the disc cannot be used"))
+    }
+
+    /// Going on without the newest session is possible: there is an older one
+    /// to go on from.
+    pub fn can_give_up_newest(&self) -> bool {
+        self.newest_lost()
+            && self.optical_dev.is_some()
+            && self.disc_error.is_none()
+            && self.unusable_file.is_none()
+            && !self.prior_sessions.is_empty()
     }
 }
 

@@ -131,8 +131,14 @@ impl App {
                     if !need_blank {
                         self.disc.prior_sessions = scan.sessions;
                         self.disc.bad_tracks = scan.bad_tracks;
-                        self.disc.session_state =
-                            load_session_state_from_sessions(&self.disc.prior_sessions);
+                        let state = load_session_state_from_sessions(&self.disc.prior_sessions);
+                        let revoked = load_revocation_from_sessions(&self.disc.prior_sessions);
+                        self.disc.unusable_file =
+                            state.as_ref().err().or(revoked.as_ref().err()).cloned();
+                        if let Some(e) = &self.disc.unusable_file {
+                            tracing::warn!("{e}");
+                        }
+                        self.disc.session_state = state.ok().flatten();
                         if let Some(ref state) = self.disc.session_state {
                             tracing::info!(
                                 version = state.version,
@@ -167,8 +173,10 @@ impl App {
                             "Blank disc in {} ({cap_summary}). Press [1] to write.",
                             dev.display()
                         )
-                    } else if self.disc.disc_error.is_none() && self.disc.newest_lost() {
-                        "Stopped: the newest session on this disc cannot be read.".into()
+                    } else if let (None, Some(reason)) =
+                        (&self.disc.disc_error, self.disc.stop_reason())
+                    {
+                        format!("Stopped: {reason}.")
                     } else if n == 0 {
                         format!(
                             "Blank disc in {} ({cap_summary}). \

@@ -33,6 +33,8 @@ The Disc Validator answers three questions:
 | `audit.chain[session N]` | PASS/ERROR | Per-session audit log hash chain verification |
 | `audit.superset[N→M]` | PASS/ERROR | Later session's audit log is a prefix-superset of earlier |
 | `audit.state_hash[N]` | PASS/ERROR | `STATE.JSON` `last_audit_hash` matches actual last record |
+| `state.parse[session N]` | WARN/ERROR | `STATE.JSON` can be parsed. WARN if a record session has none |
+| `revoked.parse[session N]` | ERROR | `REVOKED.TOML` cannot be parsed |
 | `state.rekey_unfinished` | WARN | The last Re-key was neither finished nor undone |
 | `audit.sessions_given_up` | WARN | The CA went on without a session that could not be read |
 

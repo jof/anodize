@@ -2,6 +2,7 @@ use std::path::Path;
 use std::time::SystemTime;
 
 use anodize_ca::CaError;
+use anodize_config::state::{SessionState, STATE_FILENAME};
 use anodize_config::CertProfile;
 use der::Decode;
 use sha2::{Digest, Sha256};
@@ -45,35 +46,63 @@ pub fn csr_spki_fingerprint(csr_der: &[u8]) -> Option<String> {
 
 // ── Disc session helpers ──────────────────────────────────────────────────────
 
-/// Load the most recent STATE.JSON from disc sessions (latest session first).
+/// The newest version of a file on the disc is of no use. An older version must
+/// never take its place: it would bring back old shares, an old list of HSMs, or
+/// a certificate that was revoked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnusableFile {
+    pub file: &'static str,
+    pub session: String,
+    pub reason: String,
+    /// Most likely it is not damaged, but from a newer release.
+    pub newer_release: bool,
+}
+
+impl std::fmt::Display for UnusableFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            file,
+            session,
+            reason,
+            ..
+        } = self;
+        write!(f, "{file} in session {session} cannot be used: {reason}")
+    }
+}
+
+/// The newest session that has `name`, and the file in it. Sessions without it
+/// are passed over: those of v0.1.0 did not repeat earlier files.
+fn newest_file<'a>(sessions: &'a [SessionEntry], name: &str) -> Option<(&'a str, &'a [u8])> {
+    sessions.iter().rev().find_map(|s| {
+        let file = s.files.iter().find(|f| f.name == name)?;
+        Some((s.dir_name.as_str(), file.data.as_slice()))
+    })
+}
+
+/// Load the most recent STATE.JSON from disc sessions. `None` if there is none.
 pub fn load_session_state_from_sessions(
     sessions: &[SessionEntry],
-) -> Option<anodize_config::state::SessionState> {
-    for session in sessions.iter().rev() {
-        // dev-burn: a SEED.TXT marker means "treat disc as blank from here".
-        #[cfg(feature = "dev-burn")]
-        if session.files.iter().any(|f| f.name == "SEED.TXT") {
-            tracing::info!(session = %session.dir_name, "SEED.TXT boundary — ignoring older sessions");
-            return None;
-        }
-        if let Some(file) = session
-            .files
-            .iter()
-            .find(|f| f.name == anodize_config::state::STATE_FILENAME)
-        {
-            match anodize_config::state::SessionState::from_json(&file.data) {
-                Ok(state) => return Some(state),
-                Err(e) => {
-                    tracing::warn!(
-                        session = %session.dir_name,
-                        error = %e,
-                        "STATE.JSON parse/validation failed, trying older session"
-                    );
-                }
-            }
-        }
-    }
-    None
+) -> Result<Option<SessionState>, UnusableFile> {
+    // dev-burn: a SEED.TXT marker means "treat disc as blank from here".
+    #[cfg(feature = "dev-burn")]
+    let sessions = match sessions
+        .iter()
+        .rposition(|s| s.files.iter().any(|f| f.name == "SEED.TXT"))
+    {
+        Some(seed) => &sessions[seed + 1..],
+        None => sessions,
+    };
+    let Some((session, data)) = newest_file(sessions, STATE_FILENAME) else {
+        return Ok(None);
+    };
+    SessionState::from_json(data)
+        .map(Some)
+        .map_err(|e| UnusableFile {
+            file: STATE_FILENAME,
+            session: session.into(),
+            reason: e.to_string(),
+            newer_release: e.is_from_newer_release(),
+        })
 }
 
 /// Load the most recent AUDIT.LOG bytes from disc sessions (latest session first).
@@ -117,9 +146,7 @@ pub fn is_anodize_disc(sessions: &[SessionEntry]) -> bool {
     disc_has_landing_pad(sessions)
         || (has("AUDIT.LOG", &|b| {
             anodize_audit::verify_log_bytes(b).is_ok_and(|n| n > 0)
-        }) && has("STATE.JSON", &|b| {
-            anodize_config::state::SessionState::from_json(b).is_ok()
-        }))
+        }) && has("STATE.JSON", &|b| SessionState::from_json(b).is_ok()))
 }
 
 /// Load ROOT.CRT DER bytes from the first session on disc that contains it.
@@ -132,18 +159,24 @@ pub fn load_root_cert_der_from_sessions(sessions: &[SessionEntry]) -> Option<Vec
     })
 }
 
-/// Load the most recent REVOKED.TOML from disc sessions.
+/// Load the most recent REVOKED.TOML from disc sessions. Empty if there is none.
 pub fn load_revocation_from_sessions(
     sessions: &[SessionEntry],
-) -> Vec<anodize_config::RevocationEntry> {
-    for session in sessions.iter().rev() {
-        if let Some(file) = session.files.iter().find(|f| f.name == "REVOKED.TOML") {
-            if let Ok(entries) = anodize_config::parse_revocation_list(&file.data) {
-                return entries;
-            }
-        }
-    }
-    Vec::new()
+) -> Result<Vec<anodize_config::RevocationEntry>, UnusableFile> {
+    const FILE: &str = "REVOKED.TOML";
+    let Some((session, data)) = newest_file(sessions, FILE) else {
+        return Ok(Vec::new());
+    };
+    anodize_config::parse_revocation_list(data).map_err(|e| UnusableFile {
+        file: FILE,
+        session: session.into(),
+        // The full message is a drawing over several lines.
+        reason: match e {
+            anodize_config::ConfigError::RevocationToml { source } => source.message().into(),
+            e => e.to_string(),
+        },
+        newer_release: false,
+    })
 }
 
 /// Determine the next CRL number by scanning audit logs in disc sessions:
@@ -598,6 +631,55 @@ pub(crate) mod tests {
             timestamp: SystemTime::now(),
             files,
         }
+    }
+
+    fn text_file(name: &str, text: &str) -> IsoFile {
+        IsoFile {
+            name: name.into(),
+            data: text.as_bytes().to_vec(),
+        }
+    }
+
+    #[test]
+    fn an_unusable_newest_file_is_never_replaced_by_an_older_one() {
+        let hash = "a".repeat(64);
+        let state = format!(
+            r#"{{"version":1,"root_cert_sha256":"{hash}","root_cert_der_b64":"MII",
+            "sss":{{"generation":1,"threshold":2,"total":2,
+            "custodians":[{{"name":"A","index":1}},{{"name":"B","index":2}}],
+            "pin_verify_hash":"{hash}","share_commitments":["{hash}","{hash}"]}},
+            "last_audit_hash":"{hash}","fleet":{{"devices":[]}}}}"#
+        );
+        let list = "[[entries]]\nserial = \"0ABC\"\nrevocation_time = \"2026-01-01T00:00:00Z\"\n";
+        let good = make_session(
+            "1",
+            vec![
+                text_file("STATE.JSON", &state),
+                text_file("REVOKED.TOML", list),
+            ],
+        );
+        // Sessions without the files are passed over, as v0.1.0 discs need.
+        let mut sessions = vec![good, make_session("2", vec![])];
+        assert!(load_session_state_from_sessions(&sessions)
+            .unwrap()
+            .is_some());
+        assert_eq!(load_revocation_from_sessions(&sessions).unwrap().len(), 1);
+
+        sessions.push(make_session(
+            "3",
+            vec![
+                text_file("STATE.JSON", "{"),
+                text_file("REVOKED.TOML", "[["),
+            ],
+        ));
+        let e = load_session_state_from_sessions(&sessions).unwrap_err();
+        assert_eq!((e.file, &e.session[..]), ("STATE.JSON", "3"));
+        let e = load_revocation_from_sessions(&sessions).unwrap_err();
+        assert_eq!((e.file, &e.session[..]), ("REVOKED.TOML", "3"));
+        assert!(!e.to_string().contains('\n'), "{e}");
+
+        assert!(load_session_state_from_sessions(&[]).unwrap().is_none());
+        assert!(load_revocation_from_sessions(&[]).unwrap().is_empty());
     }
 
     #[test]

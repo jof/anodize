@@ -165,6 +165,11 @@ impl SetupMode {
                         dev.display(),
                         app.disc.prior_sessions.len()
                     ),
+                    Some(dev) if app.disc.unusable_file.is_some() => format!(
+                        "  Disc in {}: {} session(s) can be read",
+                        dev.display(),
+                        app.disc.prior_sessions.len()
+                    ),
                     Some(dev) => {
                         let cap = app
                             .disc
@@ -195,6 +200,10 @@ impl SetupMode {
                     lines.push("  [Ctrl+C]  Quit".into());
                 } else if app.disc.optical_dev.is_some() && app.disc.newest_lost() {
                     lines.extend(newest_lost_lines(app));
+                } else if let (Some(_), Some(file)) =
+                    (&app.disc.optical_dev, &app.disc.unusable_file)
+                {
+                    lines.extend(unusable_file_lines(file));
                 } else {
                     if app.disc.optical_dev.is_some() {
                         if !app.disc.bad_tracks.is_empty() {
@@ -247,10 +256,41 @@ fn newest_lost_lines(app: &crate::app::App) -> Vec<String> {
         "    3. Use the backup disc.".into(),
         String::new(),
     ]);
-    if !app.disc.prior_sessions.is_empty() {
+    if app.disc.can_give_up_newest() {
         lines.push("  [c]  None of that helps: go on without it (asks first)".into());
     }
     lines.push("  [Ctrl+C]  Quit".into());
+    lines
+}
+
+/// Why setup stops at a disc whose newest STATE.JSON or REVOKED.TOML is of no use.
+fn unusable_file_lines(file: &crate::helpers::UnusableFile) -> Vec<String> {
+    let mut lines = vec![
+        String::new(),
+        format!("  STOP: {} CANNOT BE USED", file.file),
+        String::new(),
+        format!("  Session: {}", file.session),
+        format!("  Reason : {}", file.reason),
+        String::new(),
+    ];
+    if file.newer_release {
+        lines.extend([
+            "  A newer release of this program wrote this disc.".into(),
+            "  Use that release, or one after it.".into(),
+        ]);
+    } else {
+        lines.extend([
+            "  The file is damaged, or a newer release of this program wrote it.".into(),
+            "  Try the newest release, another drive, or the backup disc.".into(),
+        ]);
+    }
+    lines.extend([
+        String::new(),
+        "  An older version of the file may be on the disc, but going on from it could".into(),
+        "  forget a revocation or ask for shares that no longer open the HSM.".into(),
+        String::new(),
+        "  [Ctrl+C]  Quit".into(),
+    ]);
     lines
 }
 

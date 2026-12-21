@@ -222,6 +222,19 @@ impl SessionState {
 
     /// Parse from JSON bytes read from disc.
     pub fn from_json(data: &[u8]) -> Result<Self, StateValidationError> {
+        // Look at the version first: another one may have any other fields.
+        #[derive(Deserialize)]
+        struct Version {
+            version: u32,
+        }
+        if let Ok(Version { version: got }) = serde_json::from_slice(data) {
+            if got != STATE_VERSION {
+                return Err(StateValidationError::VersionMismatch {
+                    expected: STATE_VERSION,
+                    got,
+                });
+            }
+        }
         let state: SessionState =
             serde_json::from_slice(data).map_err(StateValidationError::JsonParse)?;
         state.validate()?;
@@ -239,6 +252,21 @@ pub enum StateValidationError {
     SssInvalid(String),
     #[error("JSON parse error: {0}")]
     JsonParse(serde_json::Error),
+}
+
+impl StateValidationError {
+    /// True if the file is most likely fine, but from a release that knows more
+    /// than this one.
+    pub fn is_from_newer_release(&self) -> bool {
+        match self {
+            Self::VersionMismatch { expected, got } => got > expected,
+            Self::JsonParse(e) => {
+                let e = e.to_string();
+                e.starts_with("unknown field") || e.starts_with("unknown variant")
+            }
+            _ => false,
+        }
+    }
 }
 
 // ── Tests ───────────────────────────────────────────────────────────────────
@@ -364,6 +392,27 @@ mod tests {
         let json = serde_json::to_vec(&state).unwrap();
         let err = SessionState::from_json(&json).unwrap_err();
         assert!(matches!(err, StateValidationError::VersionMismatch { .. }));
+    }
+
+    #[test]
+    fn a_newer_release_is_told_from_damage() {
+        let good = String::from_utf8(example_state().to_json()).unwrap();
+        let newer = |json: &str| {
+            SessionState::from_json(json.as_bytes())
+                .unwrap_err()
+                .is_from_newer_release()
+        };
+        assert!(newer(&good.replacen('{', r#"{"color":"red","#, 1)));
+        assert!(newer(&good.replace("yubihsm", "cloud-hsm")));
+        // Whatever else version 2 may look like.
+        assert!(newer(r#"{"version":2}"#));
+
+        assert!(!newer(r#"{"version":0}"#));
+        assert!(!newer(&good[..good.len() / 2]));
+        assert!(!newer(
+            &good.replace("\"threshold\": 2", "\"threshold\": 1")
+        ));
+        assert!(!newer(""));
     }
 
     #[test]

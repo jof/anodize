@@ -30,6 +30,9 @@ fn main() {
         Ok(s) => s,
         Err(e) => {
             eprintln!("error: invalid STATE.JSON: {e}");
+            if e.is_from_newer_release() {
+                eprintln!("A newer release wrote it. Use the anodize-recover of that release.");
+            }
             process::exit(1);
         }
     };

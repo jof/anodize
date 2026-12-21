@@ -9,4 +9,5 @@ mod compat;
 mod lost_sessions;
 mod rekey;
 mod rig;
+mod unusable_state;
 mod yubihsm;

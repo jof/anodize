@@ -144,6 +144,14 @@ fn snapshot(index: usize, session: &SessionEntry, findings: &mut Vec<Finding>) -
         None => {}
     }
 
+    if let Some(Err(e)) = file(session, "REVOKED.TOML").map(anodize_config::parse_revocation_list) {
+        findings.push(finding(
+            Severity::Error,
+            format!("revoked.parse[session {index}]"),
+            format!("Unreadable REVOKED.TOML in {}: {e}", session.dir_name),
+        ));
+    }
+
     SessionSnapshot {
         index,
         file_hashes,

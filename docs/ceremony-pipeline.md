@@ -14,7 +14,7 @@ Setup gates the ceremony by verifying prerequisites in order. Each gate must pas
 | 2 | **Shuttle**    | Detects and mounts shuttle USB (`ANODIZE-SHUTTLE` volume label) with `profile.toml`. Mount uses `MS_NOEXEC ∣ MS_NOSUID ∣ MS_NODEV`. |
 | 3 | **Profile**    | Parses and validates `profile.toml`. Loads cert profiles.                                                                           |
 | 4 | **HSM**        | Detects HSM device via the configured backend. No login yet — just probe.                                                           |
-| 5 | **Disc**       | Detects write-once optical disc, rejects rewritable media. Loads prior sessions + `STATE.JSON` from the disc. Stops if the [newest session cannot be read](optical-disc.md#tracks-that-cannot-be-read). |
+| 5 | **Disc**       | Detects write-once optical disc, rejects rewritable media. Loads prior sessions + `STATE.JSON` from the disc. Stops if the [newest session cannot be read](optical-disc.md#tracks-that-cannot-be-read), or if the newest `STATE.JSON` or `REVOKED.TOML` cannot be used. An older version never takes its place. |
 
 ### Device discovery
 

@@ -173,11 +173,19 @@ impl App {
             return;
         };
 
+        let revocation_list = match load_revocation_from_sessions(&self.disc.prior_sessions) {
+            Ok(list) => list,
+            Err(e) => {
+                self.set_status(e.to_string());
+                return;
+            }
+        };
+
         let env = Env {
             sss: state.sss.clone(),
             plan: CrlPlan {
                 crl_number: next_crl_number_from_sessions(&self.disc.prior_sessions),
-                revocation_list: load_revocation_from_sessions(&self.disc.prior_sessions),
+                revocation_list,
                 root_cert_der,
             },
         };
@@ -222,7 +230,13 @@ impl App {
             return;
         };
 
-        let revocation_list = load_revocation_from_sessions(&self.disc.prior_sessions);
+        let revocation_list = match load_revocation_from_sessions(&self.disc.prior_sessions) {
+            Ok(list) => list,
+            Err(e) => {
+                self.set_status(e.to_string());
+                return;
+            }
+        };
         let cert_list = gather_cert_list_from_sessions(&self.disc.prior_sessions, &revocation_list);
         let env = Env {
             sss: state.sss.clone(),
@@ -609,6 +623,13 @@ impl App {
             return;
         }
         let sessions = &self.disc.prior_sessions;
+        let revocations = match crate::helpers::load_revocation_from_sessions(sessions) {
+            Ok(list) => list.len(),
+            Err(e) => {
+                self.set_status(e.to_string());
+                return;
+            }
+        };
         let state = self.disc.session_state.as_ref();
         let tracks: Vec<_> = crate::media::lost_newest(&self.disc.bad_tracks)
             .cloned()
@@ -630,7 +651,7 @@ impl App {
                 last_event: crate::helpers::last_audit_event(sessions)
                     .unwrap_or_else(|| "(no audit log)".into()),
                 last_crl_number: crate::helpers::next_crl_number_from_sessions(sessions) - 1,
-                revocations: crate::helpers::load_revocation_from_sessions(sessions).len(),
+                revocations,
                 tracks,
             },
         };
@@ -1155,21 +1176,17 @@ impl App {
             }
             // The disc was read again since the menu was opened.
             Action::SelectOperation(op)
-                if self.disc.newest_lost() && op != Operation::ValidateDisc =>
+                if self.disc.stop_reason().is_some() && op != Operation::ValidateDisc =>
             {
-                self.set_status(
-                    "Not now: the newest session on the disc cannot be read. See [F1] Setup.",
-                );
+                let reason = self.disc.stop_reason().unwrap_or_default();
+                self.set_status(format!("Not now: {reason}. See [F1] Setup."));
             }
-            Action::ConfirmDisc if self.disc.newest_lost() => {
-                self.set_status("This disc cannot be used: its newest session cannot be read.");
+            Action::ConfirmDisc if self.disc.stop_reason().is_some() => {
+                let reason = self.disc.stop_reason().unwrap_or_default();
+                self.set_status(format!("This disc cannot be used: {reason}."));
             }
             Action::GiveUpNewestSession => {
-                if self.disc.newest_lost()
-                    && self.disc.optical_dev.is_some()
-                    && self.disc.disc_error.is_none()
-                    && !self.disc.prior_sessions.is_empty()
-                {
+                if self.disc.can_give_up_newest() {
                     self.start_give_up_sessions();
                 }
             }

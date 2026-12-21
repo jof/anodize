@@ -16,10 +16,11 @@ and written down here.
 1. Current code opens every disc, HSM and share made since v0.1.0, and can run
    every operation on them.
 2. What current code issues has the same structure as before.
-3. A disc written by a newer release may not be readable by an older one.
-   If `STATE.JSON` has an unknown field, releases so far do not stop. They
-   quietly use the one from an earlier session, so a new field has to be safe
-   for them.
+3. A disc written by a newer release may not be readable by an older one. If the
+   newest `STATE.JSON` has an unknown field or another `version`, current code
+   stops and says so. v0.1.0 and the builds up to December 2026 do not stop:
+   they quietly use the one from an earlier session, so a new field has to be
+   safe for them.
 
 **Held by** `crates/anodize-tui/src/e2e/compat.rs`, which picks up real CAs left
 behind by earlier releases (`crates/anodize-tui/tests/fixtures/`), then signs,
