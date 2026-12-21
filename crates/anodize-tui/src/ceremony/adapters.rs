@@ -27,7 +27,9 @@ use super::prompt::Prompt;
 use crate::media::{self, BurnProgress, IsoFile, SessionEntry};
 use anodize_audit::{genesis_hash, AuditLog};
 use anodize_config::state::{SessionState, STATE_FILENAME};
-use anodize_hsm::{create_backend, create_inventory, open_session_any_recognized, HsmActor};
+use anodize_hsm::{
+    create_backend, create_inventory, open_session_any_recognized, HsmActor, SlotTokenInfo,
+};
 
 /// Real HSM-backed [`Vault`]. Holds just enough config to log in; the
 /// reconstructed PIN arrives via [`Vault::login`], having already been verified
@@ -87,6 +89,26 @@ impl HsmVault {
     }
 }
 
+/// The device to initialise: the first one no CA has claimed yet.
+///
+/// An initialised device already holds somebody's key and PIN. Bootstrapping it
+/// could only fail, so it is never picked.
+fn bootstrap_target(tokens: &[SlotTokenInfo]) -> Result<&SlotTokenInfo, Abort> {
+    if tokens.is_empty() {
+        return Err(Abort::new(
+            "No HSM token slots found. Insert an HSM device.",
+        ));
+    }
+    tokens
+        .iter()
+        .find(|t| !t.user_pin_initialized)
+        .ok_or_else(|| {
+            Abort::new(
+                "Every connected HSM is already initialised. Insert a factory-fresh HSM device.",
+            )
+        })
+}
+
 impl Vault for HsmVault {
     fn login<'a>(&'a mut self, pin: Pin) -> Result<Box<dyn Session + 'a>, Abort> {
         let pin: SecretString = pin;
@@ -120,13 +142,10 @@ impl Vault for HsmVault {
         let backend =
             create_backend(self.backend).map_err(|e| Abort::new(format!("HSM backend: {e}")))?;
 
-        // Find an uninitialised (or first available) token slot.
         let tokens = backend
             .list_tokens()
             .map_err(|e| Abort::new(format!("HSM enumerate failed: {e}")))?;
-        let target = tokens
-            .first()
-            .ok_or_else(|| Abort::new("No HSM token slots found. Insert an HSM device."))?;
+        let target = bootstrap_target(&tokens)?;
 
         let hsm = backend
             .bootstrap(target.slot_id, &pin, &pin, &self.token_label)
@@ -931,6 +950,29 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("anodize-archive-test-{tag}-{nanos}"));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    fn token(serial: &str, initialised: bool) -> SlotTokenInfo {
+        SlotTokenInfo {
+            slot_id: 0,
+            token_label: String::new(),
+            model: String::new(),
+            serial_number: serial.into(),
+            login_required: true,
+            user_pin_initialized: initialised,
+            user_pin_locked: false,
+            min_pin_len: 0,
+            max_pin_len: 0,
+            token_initialized: true,
+        }
+    }
+
+    #[test]
+    fn bootstrap_skips_initialised_devices() {
+        let fleet = [token("claimed", true), token("fresh", false)];
+        assert_eq!(bootstrap_target(&fleet).unwrap().serial_number, "fresh");
+        assert!(bootstrap_target(&fleet[..1]).is_err());
+        assert!(bootstrap_target(&[]).is_err());
     }
 
     #[test]
