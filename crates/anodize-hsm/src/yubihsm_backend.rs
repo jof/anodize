@@ -139,11 +139,7 @@ impl HsmBackend for YubiHsmBackend {
             pin.expose_secret().as_bytes(),
             true,
         )
-        .map_err(|e| {
-            HsmError::BackendError(format!(
-                "YubiHSM open_session_by_id: serial {device_id}: {e}"
-            ))
-        })?;
+        .map_err(|e| e.into_hsm(device_id, "cannot open YubiHSM"))?;
         Ok(Box::new(YubiHsmSession { client, serial }))
     }
 
@@ -863,7 +859,7 @@ impl HsmBackup for YubiHsmBackupImpl {
             old_pin.expose_secret().as_bytes(),
             true,
         )
-        .map_err(|e| HsmError::BackendError(format!("connect to {device_id} with old PIN: {e}")))?;
+        .map_err(|e| e.into_hsm(device_id, "cannot open YubiHSM"))?;
 
         // Drain audit log before mutating — force-audit blocks ops when full.
         if let Ok(log) = client.get_log_entries() {

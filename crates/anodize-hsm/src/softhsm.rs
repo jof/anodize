@@ -98,6 +98,19 @@ fn init_ctx(module_path: &Path) -> Result<Pkcs11> {
     Ok(ctx)
 }
 
+/// Log in as the user, keeping a wrong PIN apart from every other failure.
+fn login(session: &Session, token_label: &str, pin: &SecretString) -> Result<()> {
+    use cryptoki::error::{Error, RvError};
+    session
+        .login(UserType::User, Some(pin))
+        .map_err(|e| match e {
+            Error::Pkcs11(RvError::PinIncorrect, _) => {
+                HsmError::PinRejected(token_label.to_string())
+            }
+            e => HsmError::Pkcs11(e),
+        })
+}
+
 fn token_info_from_slot(ctx: &Pkcs11, slot: cryptoki::slot::Slot) -> Option<SlotTokenInfo> {
     ctx.get_token_info(slot).ok().map(|ti| SlotTokenInfo {
         slot_id: slot.id(),
@@ -166,7 +179,7 @@ impl HsmBackend for SoftHsmBackend {
             .ok_or_else(|| HsmError::TokenNotFound(label.to_string()))?;
 
         let session = ctx.open_rw_session(slot)?;
-        session.login(UserType::User, Some(pin))?;
+        login(&session, label, pin)?;
 
         Ok(Box::new(Pkcs11Hsm {
             ctx,
@@ -694,7 +707,7 @@ impl Pkcs11BackupImpl {
             .ok_or_else(|| HsmError::TokenNotFound(token_label.to_string()))?;
 
         let session = ctx.open_rw_session(slot)?;
-        session.login(UserType::User, Some(pin))?;
+        login(&session, token_label, pin)?;
         Ok(session)
     }
 

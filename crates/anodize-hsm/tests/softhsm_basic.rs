@@ -417,3 +417,43 @@ fn change_pin_on_device_dyn_dispatch() {
 
     println!("change_pin_on_device (dyn HsmBackup): OK");
 }
+
+#[test]
+fn a_refused_pin_is_not_just_any_failure() {
+    use anodize_hsm::{HsmBackend, HsmError};
+    let Some(module) = softhsm::module() else {
+        return;
+    };
+    softhsm::init_test_token("anodize-refused");
+    let backend = anodize_hsm::SoftHsmBackend::with_module(module).unwrap();
+    let wrong = secrecy::SecretString::from("wrong");
+    let open = |id| backend.open_session_by_id(id, &wrong).err();
+    assert!(matches!(
+        open("anodize-refused"),
+        Some(HsmError::PinRejected(_))
+    ));
+    assert!(matches!(
+        open("no-such-token"),
+        Some(HsmError::TokenNotFound(_))
+    ));
+}
+
+/// Dropping the actor closes the session before it returns. SoftHSM2 shows
+/// whether it did: while a login is open, a second one on the same token fails.
+#[test]
+fn dropping_the_actor_closes_the_session() {
+    use anodize_hsm::HsmBackend;
+    let Some(module) = softhsm::module() else {
+        return;
+    };
+    softhsm::init_test_token("anodize-drop");
+    let backend = anodize_hsm::SoftHsmBackend::with_module(module).unwrap();
+    let pin = secrecy::SecretString::from("1234");
+    for _ in 0..50 {
+        let actor = HsmActor::spawn(backend.open_session("anodize-drop", &pin).unwrap());
+        assert!(backend.open_session("anodize-drop", &pin).is_err());
+        let second_handle = actor.clone();
+        drop(actor);
+        drop(second_handle);
+    }
+}

@@ -182,3 +182,39 @@ fn inventory_tells_fresh_and_used_devices_apart() {
         .collect();
     assert_eq!(states, [(A, "bootstrapped"), (B, "factory-default")]);
 }
+
+/// Re-key decides what to do with a device by this distinction, so an unplugged
+/// device must never look like one that refused the PIN.
+#[test]
+fn a_refused_pin_is_not_just_any_failure() {
+    use anodize_hsm::HsmError;
+    let bus = bus(&[A, B]);
+    let backend = create_backend(Yubihsm).unwrap();
+    let backup = create_backup(Yubihsm).unwrap();
+    backend.bootstrap(0, &pin(""), &pin("secret"), "x").unwrap();
+
+    let open = |serial| backend.open_session_by_id(serial, &pin("wrong")).err();
+    assert!(matches!(open(A), Some(HsmError::PinRejected(s)) if s == A));
+    let change = backup.change_pin_on_device(A, &pin("wrong"), &pin("x"));
+    assert!(matches!(change, Err(HsmError::PinRejected(_))));
+    // Factory-fresh: there is no key of ours to compare the PIN with.
+    assert!(matches!(open(B), Some(HsmError::BackendError(_))));
+    bus.unplug(A);
+    assert!(matches!(open(A), Some(HsmError::BackendError(_))));
+}
+
+/// One device with another PIN must not keep the rest of the fleet from being
+/// used.
+#[test]
+fn fleet_login_goes_on_after_a_refusal() {
+    use anodize_hsm::{open_session_any_recognized, HsmError};
+    let _bus = bus(&[A, B]);
+    let backend = create_backend(Yubihsm).unwrap();
+    let inventory = create_inventory(Yubihsm).unwrap();
+    backend.bootstrap(0, &pin(""), &pin("a"), "x").unwrap();
+    backend.bootstrap(1, &pin(""), &pin("b"), "x").unwrap();
+    let login = |p| open_session_any_recognized(&*backend, &*inventory, &[A, B], &pin(p));
+    assert_eq!(login("a").unwrap().0, A);
+    assert_eq!(login("b").unwrap().0, B);
+    assert!(matches!(login("c"), Err(HsmError::PinRejected(_))));
+}

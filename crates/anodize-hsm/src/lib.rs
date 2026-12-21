@@ -33,6 +33,10 @@ pub enum HsmError {
     ModuleNotFound(String),
     #[error("HSM backend error: {0}")]
     BackendError(String),
+    /// The device was reached and refused the PIN. Any other failure to log in
+    /// says nothing about the PIN and is reported as a different error.
+    #[error("PIN rejected by HSM {0}")]
+    PinRejected(String),
 }
 
 pub type Result<T> = std::result::Result<T, HsmError>;
@@ -211,8 +215,9 @@ pub trait HsmInventory: Send {
     fn enumerate_devices(&self) -> Result<Vec<HsmDeviceInfo>>;
 }
 
-/// Open a session on the first connected device whose ID is in the caller's
-/// fleet list. Composes `enumerate_devices()` + `open_session_by_id()`.
+/// Open a session on the first connected fleet device that accepts `pin`.
+/// Composes `enumerate_devices()` + `open_session_by_id()`. If none does, the
+/// error is the one from the first device tried.
 ///
 /// Returns `(device_id, session)` so the caller knows which device was used.
 pub fn open_session_any_recognized(
@@ -222,15 +227,20 @@ pub fn open_session_any_recognized(
     pin: &SecretString,
 ) -> Result<(String, Box<dyn Hsm>)> {
     let connected = inventory.enumerate_devices()?;
+    let mut first_error = None;
     for device in &connected {
         if fleet_device_ids.contains(&device.serial.as_str()) {
-            let session = backend.open_session_by_id(&device.serial, pin)?;
-            return Ok((device.serial.clone(), session));
+            match backend.open_session_by_id(&device.serial, pin) {
+                Ok(session) => return Ok((device.serial.clone(), session)),
+                Err(e) => {
+                    tracing::warn!(device = %device.serial, "fleet login failed, trying the next: {e}");
+                    first_error.get_or_insert(e);
+                }
+            }
         }
     }
-    Err(HsmError::TokenNotFound(
-        "no recognized fleet device connected".into(),
-    ))
+    Err(first_error
+        .unwrap_or_else(|| HsmError::TokenNotFound("no recognized fleet device connected".into())))
 }
 
 /// Create the inventory implementation for the given backend kind.
@@ -446,9 +456,24 @@ fn actor_loop(mut hsm: Box<dyn Hsm>, rx: std::sync::mpsc::Receiver<HsmRequest>) 
 ///
 /// `Clone` gives a second handle to the same underlying session; callers share
 /// the session safely because all requests are serialised on the actor thread.
+///
+/// Dropping the last handle waits until the session is closed, so the device
+/// can be opened again right away.
 #[derive(Clone)]
 pub struct HsmActor {
+    // Dropped before `_thread`, which ends the actor's request loop.
     tx: std::sync::mpsc::SyncSender<HsmRequest>,
+    _thread: std::sync::Arc<ActorThread>,
+}
+
+struct ActorThread(Option<std::thread::JoinHandle<()>>);
+
+impl Drop for ActorThread {
+    fn drop(&mut self) {
+        if let Some(thread) = self.0.take() {
+            let _ = thread.join();
+        }
+    }
 }
 
 impl HsmActor {
@@ -456,11 +481,14 @@ impl HsmActor {
     /// is owned exclusively by the actor thread for its lifetime.
     pub fn spawn(hsm: Box<dyn Hsm>) -> Self {
         let (tx, rx) = std::sync::mpsc::sync_channel(8);
-        std::thread::Builder::new()
+        let thread = std::thread::Builder::new()
             .name("hsm-actor".into())
             .spawn(move || actor_loop(hsm, rx))
             .expect("failed to spawn HSM actor thread");
-        Self { tx }
+        Self {
+            tx,
+            _thread: std::sync::Arc::new(ActorThread(Some(thread))),
+        }
     }
 
     /// Return detailed slot + token info for every populated slot,
