@@ -1247,6 +1247,12 @@ impl App {
             Action::SelectOperation(op) if self.rekey_unfinished() && op.uses_hsm_pin() => {
                 self.set_status("Not now: finish or undo the interrupted Re-key first, with [5].");
             }
+            // Another CA on the disc would hide the one it has.
+            Action::SelectOperation(Operation::InitRoot)
+                if crate::helpers::disc_has_ca(&self.disc.prior_sessions) =>
+            {
+                self.set_status("The disc already has a CA. A new CA needs a blank disc.");
+            }
             Action::SelectOperation(op) => match op {
                 Operation::InitRoot => self.start_init_root(),
                 Operation::IssueCrl => self.start_issue_crl(),

@@ -1,9 +1,10 @@
 //! Whole ceremonies on the production HSM backend, against simulated devices.
 
+use crossterm::event::KeyCode;
 use der::Decode;
 use x509_cert::certificate::Certificate;
 
-use super::rig::{csr, Card, Rig};
+use super::rig::{csr, Card, Rig, HAS_CA};
 
 const PRIMARY: &str = "0011112222";
 const SPARE: &str = "0033334444";
@@ -44,6 +45,50 @@ fn a_spare_hsm_takes_over_from_a_dead_one() {
     rig.sign_csr(&cards[1..]);
     let ops = Certificate::from_der(&rig.disc_file("OPS.CRT")).unwrap();
     anodize_ca::verify_cert_issued_by(&ops, &root).unwrap();
+}
+
+/// A second HSM that is still factory-fresh is all that InitRoot needs, but a
+/// second CA on the disc would hide the first one.
+#[test]
+fn init_root_refuses_a_disc_that_has_a_ca() {
+    let mut rig = Rig::with_yubihsms(&[PRIMARY, SPARE]);
+    rig.setup_blank_disc();
+    let cards = rig.init_root(&["Alice", "Bob"], 2);
+    let root = rig.disc_file("ROOT.CRT");
+    rig.back_to_menu();
+    let before = rig.drive.disc();
+
+    rig.on("Select Operation", '1');
+    let screen = rig.wait(HAS_CA);
+    assert!(screen.contains("Select Operation"), "{screen}");
+    assert_eq!(rig.drive.disc(), before);
+
+    rig.issue_crl(&cards);
+    assert_eq!(rig.disc_file("ROOT.CRT"), root);
+}
+
+/// The intent is on the disc and the first HSM has been set up, but there is no
+/// CA yet.
+#[test]
+fn an_init_root_stopped_before_the_record_can_be_run_again() {
+    let mut rig = Rig::with_yubihsms(&[PRIMARY, SPARE]);
+    rig.setup_blank_disc();
+    rig.on("Select Operation", '1');
+    rig.enter_custodians(&["Alice", "Bob"], 2);
+    let cards = rig.copy_shares(&["Alice", "Bob"]);
+    rig.enter_shares(&cards);
+    rig.on("Clock Re-confirm", '1');
+    rig.wait("Certificate Preview");
+    rig.key(KeyCode::Esc);
+    rig.back_from_abort();
+    assert_eq!(rig.session_kinds(), ["landing", "intent"]);
+
+    let cards = rig.init_root(&["Alice", "Bob"], 2);
+    rig.back_to_menu();
+    let fleet = rig.state().fleet;
+    let ids: Vec<_> = fleet.devices.iter().map(|d| &d.device_id).collect();
+    assert_eq!(ids, [SPARE]);
+    rig.issue_crl(&cards);
 }
 
 /// Re-keying changes the PIN on every HSM in the fleet, so that no device is

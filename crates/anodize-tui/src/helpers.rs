@@ -79,20 +79,33 @@ fn newest_file<'a>(sessions: &'a [SessionEntry], name: &str) -> Option<(&'a str,
     })
 }
 
+/// The sessions that count. In dev-burn builds, a SEED.TXT marker means "treat
+/// disc as blank from here".
+fn since_seed(sessions: &[SessionEntry]) -> &[SessionEntry] {
+    #[cfg(feature = "dev-burn")]
+    if let Some(seed) = sessions
+        .iter()
+        .rposition(|s| s.files.iter().any(|f| f.name == "SEED.TXT"))
+    {
+        return &sessions[seed + 1..];
+    }
+    sessions
+}
+
+/// True if any session has a root certificate or a STATE.JSON, usable or not.
+/// The newest one is not enough: v0.1.0 did not repeat earlier files.
+pub fn disc_has_ca(sessions: &[SessionEntry]) -> bool {
+    since_seed(sessions)
+        .iter()
+        .flat_map(|s| &s.files)
+        .any(|f| f.name == "ROOT.CRT" || f.name == STATE_FILENAME)
+}
+
 /// Load the most recent STATE.JSON from disc sessions. `None` if there is none.
 pub fn load_session_state_from_sessions(
     sessions: &[SessionEntry],
 ) -> Result<Option<SessionState>, UnusableFile> {
-    // dev-burn: a SEED.TXT marker means "treat disc as blank from here".
-    #[cfg(feature = "dev-burn")]
-    let sessions = match sessions
-        .iter()
-        .rposition(|s| s.files.iter().any(|f| f.name == "SEED.TXT"))
-    {
-        Some(seed) => &sessions[seed + 1..],
-        None => sessions,
-    };
-    let Some((session, data)) = newest_file(sessions, STATE_FILENAME) else {
+    let Some((session, data)) = newest_file(since_seed(sessions), STATE_FILENAME) else {
         return Ok(None);
     };
     SessionState::from_json(data)
@@ -680,6 +693,23 @@ pub(crate) mod tests {
 
         assert!(load_session_state_from_sessions(&[]).unwrap().is_none());
         assert!(load_revocation_from_sessions(&[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_ca_in_any_session_counts() {
+        let landing = || make_session("1", vec![text_file("ANODIZE.ID", "")]);
+        let intent = || make_session("2", vec![text_file("AUDIT.LOG", "{}")]);
+        assert!(!disc_has_ca(&[]));
+        assert!(!disc_has_ca(&[landing(), intent()]));
+
+        // An unusable file counts too, and later sessions need not repeat it.
+        for file in ["ROOT.CRT", "STATE.JSON"] {
+            let mut sessions = vec![make_session("1", vec![text_file(file, "?")]), intent()];
+            assert!(disc_has_ca(&sessions), "{file}");
+            // Only dev-burn builds can start over on a used disc.
+            sessions.push(make_session("3", vec![text_file("SEED.TXT", "")]));
+            assert_eq!(disc_has_ca(&sessions), !cfg!(feature = "dev-burn"));
+        }
     }
 
     #[test]

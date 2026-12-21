@@ -11,7 +11,7 @@ use crossterm::event::KeyCode;
 use der::Decode;
 use x509_cert::certificate::Certificate;
 
-use super::rig::{csr, fixture_dir, fixture_names, Rig};
+use super::rig::{csr, fixture_dir, fixture_names, Rig, HAS_CA};
 use crate::media::emu::{Disc, Drive, PROFILE_BD_R};
 use crate::media::{scan_disc, SessionEntry};
 use crate::validation::validate_sessions;
@@ -47,8 +47,13 @@ fn carry_on(name: &str) {
         .max()
         .unwrap();
 
-    // The old shares unlock the old HSM, and the root key signs a new CRL.
+    // It is not to be replaced by a new CA.
     rig.setup();
+    rig.on("Select Operation", '1');
+    rig.wait(HAS_CA);
+    assert_eq!(rig.drive.disc(), before);
+
+    // The old shares unlock the old HSM, and the root key signs a new CRL.
     rig.on("Select Operation", '4');
     rig.on("Sign and write CRL", '1');
     rig.unlock(&cards[1..]);

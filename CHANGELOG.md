@@ -62,6 +62,8 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - A YubiHSM with a full log failed in the middle of a ceremony.
 - A disc without any readable session was taken for a blank one.
 - One HSM that refused the PIN kept the others in the fleet from being used.
+- InitRoot was not refused on a disc that already has a CA. With a fresh HSM it
+  ran to the end, and the new CA took the place of the old one.
 - InitRoot could pick an HSM that was already in use instead of a fresh one.
 - Re-key always failed on a CA with an HSM in its fleet.
 - A revoked serial with an odd number of digits was silently left out of CRLs,

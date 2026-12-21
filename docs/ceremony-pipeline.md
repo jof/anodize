@@ -51,6 +51,8 @@ The TUI displays a phase progress bar showing the current phase. Each phase tran
 
 Bootstrap the root CA. Generates a P-384 keypair on the HSM, creates a self-signed root certificate + initial empty CRL, splits the HSM PIN into SSS shares.
 
+It is refused if any session on the disc has a `ROOT.CRT` or a `STATE.JSON`: a new CA needs a blank disc. If an earlier InitRoot stopped before its record session, the disc has neither, and InitRoot can be run again.
+
 - **Planning**: custodian names, threshold *k*, total *n*.
 - **Quorum**: generates 32-byte random PIN, splits via SSS, distributes shares (ShareReveal), verifies all shares via round-trip re-entry (ShareInput).
 - **Execute**: HSM bootstrap → `C_GenerateKeyPair` → root cert + CRL construction.

@@ -93,6 +93,7 @@ Seal the HSM in a tamper-evident bag labelled with today's date and the token la
 ### Step 4 — Select InitRoot and configure custodians
 
 1. Switch to the Ceremony tab and press `[1]` to select **Init Root CA**.
+   It is refused if the disc already has a CA. A new CA needs a blank disc.
 2. The Custodian Setup screen appears:
    - Enter each custodian's name and press Enter to add them (minimum 2).
    - After all names are entered, press Enter to advance to threshold selection.

@@ -27,6 +27,9 @@ use crate::media::{scan_disc, SessionEntry};
 /// it only elapses on failure.
 const PATIENCE: Duration = Duration::from_secs(8);
 
+/// What the status line says when InitRoot is refused.
+pub const HAS_CA: &str = "The disc already has a CA. A new CA needs a blank disc.";
+
 /// The words of one share, as copied off the screen by its custodian.
 pub type Card = Vec<String>;
 
