@@ -194,6 +194,69 @@ fn revoke_then_refresh_crl() {
     assert_disc_sound(&rig);
 }
 
+// ── Re-key ───────────────────────────────────────────────────────────────────
+
+#[test]
+fn rekey_retires_old_shares() {
+    let Some((mut rig, old)) = with_root() else {
+        return;
+    };
+    rig.on("Select Operation", '5');
+    rig.on("Re-key Shares", '1');
+    rig.unlock(&old[..2]);
+    let new_names = &["Dan", "Erin"];
+    rig.enter_custodians(new_names, 2);
+    let new = rig.copy_shares(new_names);
+    rig.enter_shares(&new);
+    rig.wait("Shares re-keyed");
+    let sss = rig.state().sss;
+    assert_eq!((sss.generation, sss.threshold, sss.total), (2, 2, 2));
+    assert_disc_sound(&rig);
+
+    rig.reboot();
+    rig.setup();
+    // An old share is refused at entry…
+    rig.on("Select Operation", '4');
+    rig.on("Sign and write CRL", '1');
+    rig.enter_shares(&old[..1]);
+    assert!(rig.screen().contains("1/2 shares"), "{}", rig.screen());
+    rig.key(KeyCode::Esc);
+    rig.wait("Ceremony Aborted");
+    rig.key(KeyCode::Esc);
+    rig.on("Disc ready in", '1');
+    // …and the new ones unlock the same CA key.
+    rig.on("Select Operation", '4');
+    rig.on("Sign and write CRL", '1');
+    rig.unlock(&new);
+    rig.wait("CRL #2 written");
+    revoked(&rig, 2);
+    assert_disc_sound(&rig);
+}
+
+#[test]
+fn rekey_aborted_after_reveal_keeps_the_old_shares() {
+    let Some((mut rig, old)) = with_root() else {
+        return;
+    };
+    rig.on("Select Operation", '5');
+    rig.on("Re-key Shares", '1');
+    rig.unlock(&old[..2]);
+    let new_names = &["Dan", "Erin"];
+    rig.enter_custodians(new_names, 2);
+    rig.copy_shares(new_names);
+    rig.wait("Share Input");
+    rig.key(KeyCode::Esc);
+    rig.wait("Ceremony Aborted");
+    rig.key(KeyCode::Esc);
+    rig.on("Disc ready in", '1');
+
+    rig.on("Select Operation", '4');
+    rig.on("Sign and write CRL", '1');
+    rig.unlock(&old[..2]);
+    rig.wait("CRL #2 written");
+    assert_eq!(rig.state().sss.generation, 1);
+}
+
 // ── Disc handling ────────────────────────────────────────────────────────────
 
 #[test]

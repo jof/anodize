@@ -58,34 +58,24 @@ impl HsmVault {
 }
 
 impl HsmVault {
-    /// Roll back already-changed backup devices to the old PIN.
+    /// Roll back already-changed backup devices to the old PIN. Returns the
+    /// devices that could not be rolled back.
     fn rollback_backup_pins(
         backup: &dyn anodize_hsm::HsmBackup,
         changed: &[String],
         current_pin: &SecretString,
         target_pin: &SecretString,
-    ) {
+    ) -> Vec<String> {
+        let mut stuck = Vec::new();
         for id in changed {
             if let Err(e) = backup.change_pin_on_device(id, current_pin, target_pin) {
                 tracing::error!(device = %id, "rollback backup PIN failed: {e}");
+                stuck.push(id.clone());
             } else {
                 tracing::info!(device = %id, "rolled back backup PIN");
             }
         }
-    }
-
-    /// Roll back the primary HSM to the old PIN.
-    fn rollback_primary_pin(
-        actor: &mut anodize_hsm::HsmActor,
-        current: &SecretString,
-        target: &SecretString,
-    ) {
-        use anodize_hsm::Hsm as _;
-        if let Err(e) = actor.change_pin(current, target) {
-            tracing::error!("rollback primary PIN failed: {e}");
-        } else {
-            tracing::info!("rolled back primary PIN");
-        }
+        stuck
     }
 }
 
@@ -115,25 +105,30 @@ impl Vault for HsmVault {
         let backend =
             create_backend(self.backend).map_err(|e| Abort::new(format!("HSM backend: {e}")))?;
 
-        let hsm = if self.fleet_ids.is_empty() {
-            backend
+        let (device_id, hsm) = if self.fleet_ids.is_empty() {
+            let hsm = backend
                 .open_session(&self.token_label, &pin)
-                .map_err(|e| Abort::new(format!("HSM open/login failed: {e}")))?
+                .map_err(|e| Abort::new(format!("HSM open/login failed: {e}")))?;
+            (self.token_label.clone(), hsm)
         } else {
             let inventory = create_inventory(self.backend)
                 .map_err(|e| Abort::new(format!("HSM inventory: {e}")))?;
             let id_refs: Vec<&str> = self.fleet_ids.iter().map(String::as_str).collect();
-            let (device_id, hsm) =
-                open_session_any_recognized(&*backend, &*inventory, &id_refs, &pin)
-                    .map_err(|e| Abort::new(format!("Fleet login failed: {e}")))?;
-            tracing::info!(device_id = %device_id, "ceremony: authenticated to fleet device");
-            hsm
+            open_session_any_recognized(&*backend, &*inventory, &id_refs, &pin)
+                .map_err(|e| Abort::new(format!("Fleet login failed: {e}")))?
         };
+        tracing::info!(device_id = %device_id, "ceremony: authenticated to HSM");
 
         Ok(Box::new(HsmSession {
             actor: HsmActor::spawn(hsm),
             key_label: self.key_label.clone(),
-            device: None,
+            // RekeyShares relies on this to skip the primary when it changes the
+            // PIN on the rest of the fleet.
+            device: Some(DeviceInfo {
+                device_id,
+                model: format!("{:?}", self.backend),
+                backend: self.backend,
+            }),
         }))
     }
 
@@ -198,13 +193,15 @@ impl Vault for HsmVault {
                         device = %device_id,
                         "RekeyShares: fleet PIN change failed: {e}, initiating rollback"
                     );
-                    Self::rollback_backup_pins(&*backup_impl, &changed, new_pin, old_pin);
-                    // Note: primary rollback must be done by the caller who owns the session.
-                    return Err(Abort::new(format!(
-                        "PIN change failed on fleet device {device_id}: {e}. \
-                         All backup HSMs rolled back to old PIN. \
-                         Primary HSM still has the new PIN — caller must roll back."
-                    )));
+                    let stuck =
+                        Self::rollback_backup_pins(&*backup_impl, &changed, new_pin, old_pin);
+                    // The caller owns the primary's session and rolls it back.
+                    let backups = if stuck.is_empty() {
+                        "every backup HSM is on the old PIN".to_string()
+                    } else {
+                        format!("backup HSMs STUCK on the NEW PIN: {}", stuck.join(", "))
+                    };
+                    return Err(Abort::new(format!("{device_id}: {e} ({backups})")));
                 }
             }
         }

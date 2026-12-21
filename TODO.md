@@ -55,15 +55,6 @@ after a system crash or unexpected power loss.
   operator-supplied explanation of the incongruity so the discrepancy is
   permanently recorded.
 
-## Rekey abort after share reveal still commits to HSM
-
-Aborting the RekeyShares ceremony after all Shamir shares have been revealed
-(but before the operator confirms transcription on the last share) still
-appears to complete the rekey on the HSM and/or state.json.  The ceremony should either:
-- defer the irreversible HSM operation until after all confirmations, or
-- detect the incomplete confirmation and roll back / warn the operator that
-  the new shares are now live despite the abort.
-
 ## HSM Pairing -- no shares
 When pairing two HSMs together, we shouldn't gather share inputs from the operators and the HSM PIN is not needed for this operation.
 

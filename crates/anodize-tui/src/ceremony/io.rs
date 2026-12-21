@@ -491,8 +491,9 @@ pub trait Vault {
     }
 
     /// Change the PIN on all backup/fleet HSMs (excluding the primary, which
-    /// the session already changed). On failure, rolls back all already-changed
-    /// devices and the primary back to `old_pin`. Returns device IDs changed.
+    /// the session already changed). On failure, rolls the changed backups back
+    /// to `old_pin` and reports any that are stuck; the caller rolls back the
+    /// primary. Returns device IDs changed.
     fn change_pin_fleet(
         &self,
         _old_pin: &Pin,

@@ -147,13 +147,18 @@ pub fn rekey_shares(
         }
         Err(e) => {
             // Re-login with the new PIN to roll back the primary to old.
-            let new_pin_for_rollback = new_pin_hex.clone();
-            if let Ok(mut rollback_sess) = vault.login(new_pin_for_rollback) {
-                let _ = rollback_sess.change_pin(&new_pin_hex.clone(), &old_pin_hex);
-            }
-            return Err(Abort::new(format!(
-                "Fleet PIN propagation failed (all HSMs rolled back): {e}"
-            )));
+            let rolled_back = vault
+                .login(new_pin_hex.clone())
+                .and_then(|mut sess| sess.change_pin(&new_pin_hex, &old_pin_hex));
+            return Err(match rolled_back {
+                Ok(()) => Abort::new(format!(
+                    "Fleet PIN change failed; the primary HSM is back on the old PIN: {e}"
+                )),
+                Err(re) => Abort::new(format!(
+                    "Fleet PIN change failed: {e}. The primary HSM could NOT be rolled back \
+                     and still has the NEW PIN. Keep both the old and the new shares: {re}"
+                )),
+            });
         }
     }
 
@@ -335,5 +340,41 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(arc.intents, 1);
         assert_eq!(arc.records, 0, "no record when shares not verified");
+    }
+
+    /// A fleet whose backup refuses the new PIN. The primary accepts logins
+    /// until `logins` runs out.
+    struct BrokenFleet {
+        logins: u32,
+    }
+
+    impl Vault for BrokenFleet {
+        fn login<'a>(&'a mut self, _pin: Pin) -> Result<Box<dyn Session + 'a>, Abort> {
+            self.logins = self
+                .logins
+                .checked_sub(1)
+                .ok_or_else(|| Abort::new("primary unplugged"))?;
+            Ok(Box::new(FakeSession))
+        }
+
+        fn change_pin_fleet(&self, _: &Pin, _: &Pin, _: &str) -> Result<Vec<String>, Abort> {
+            Err(Abort::new("backup unplugged"))
+        }
+    }
+
+    #[test]
+    fn failed_fleet_change_reports_whether_the_primary_was_rolled_back() {
+        for (logins, expected) in [(2, "back on the old PIN"), (1, "still has the NEW PIN")] {
+            let mut arc = FakeArchive::new();
+            let err = rekey_shares(
+                &sample_env(),
+                &mut FakeOperator::new(),
+                &mut BrokenFleet { logins },
+                &mut arc,
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains(expected), "{err}");
+            assert_eq!(arc.records, 0);
+        }
     }
 }
