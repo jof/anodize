@@ -121,7 +121,7 @@ If the target device still has factory-default auth, the backup operation bootst
 
 ### PIN propagation
 
-During `RekeyShares`, after the PIN is changed on the primary, all fleet backup devices receive the new PIN via `change_pin_on_device()`. This ensures every fleet member stays in sync. Failure triggers automatic rollback — see [SSS & PIN Management](sss-pin-management.md#failure-recovery).
+`RekeyShares` needs every active fleet device connected. It checks that before it hands out new shares, then changes the PIN on each with `change_pin_on_device()` and asks each device which PIN it accepts. If one fails, the others get the old PIN back. A device that is lost for good can be removed from the fleet when the interrupted Re-key is finished or undone — see [SSS & PIN Management](sss-pin-management.md#failure-recovery).
 
 ---
 

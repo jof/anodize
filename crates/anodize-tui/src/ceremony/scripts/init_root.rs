@@ -187,6 +187,7 @@ pub fn init_root(
         root_cert_sha256: cert_hash,
         root_cert_der_b64: cert_b64,
         sss: sss.clone(),
+        pending_sss: None,
         revocation_list: Vec::new(),
         crl_number: 1,
         last_audit_hash: String::new(), // filled by archive
@@ -379,9 +380,6 @@ pub(crate) mod tests {
                 backend: anodize_config::HsmBackendKind::Softhsm,
             })
         }
-        fn change_pin(&mut self, _old: &Pin, _new: &Pin) -> Result<(), Abort> {
-            Ok(())
-        }
     }
 
     /// Fake archive: counts intent/record/shuttle calls.
@@ -409,6 +407,13 @@ pub(crate) mod tests {
         fn commit_intent(&mut self, _: IntentEvent) -> Result<IntentCommitted, Abort> {
             self.intents += 1;
             Ok(IntentCommitted::new("test-intent"))
+        }
+        fn commit_prepared(
+            &mut self,
+            _: &IntentCommitted,
+            _: &SssMetadata,
+        ) -> Result<RekeyPrepared, Abort> {
+            Ok(RekeyPrepared::new())
         }
         fn commit_record(
             &mut self,

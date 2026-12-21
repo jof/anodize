@@ -371,9 +371,10 @@ impl App {
         self.set_status("SignCsr ceremony started.");
     }
 
-    /// Start the RekeyShares ceremony.
+    /// Start the RekeyShares ceremony, or the one that finishes or undoes it if
+    /// the disc says that the last one stopped half-way.
     pub fn start_rekey_shares(&mut self) {
-        use crate::ceremony::io::{Env, RekeyPlan};
+        use crate::ceremony::io::{Env, RekeyPlan, ResumeRekeyPlan};
         use crate::ceremony::run::{CeremonyRun, VaultConfig};
 
         let Some(profile) = self.profile.as_ref() else {
@@ -385,10 +386,6 @@ impl App {
             return;
         };
 
-        let env = Env {
-            sss: state.sss.clone(),
-            plan: RekeyPlan,
-        };
         let vault = VaultConfig {
             backend: profile.hsm.backend,
             token_label: profile.hsm.token_label.clone(),
@@ -402,9 +399,22 @@ impl App {
         };
         let archive = self.archive_config();
 
-        self.ceremony_run = Some(CeremonyRun::spawn_rekey_shares(env, vault, archive));
+        let sss = state.sss.clone();
+        if let Some(pending) = state.pending_sss.clone() {
+            let fleet = state.fleet.clone();
+            let plan = ResumeRekeyPlan { pending, fleet };
+            let env = Env { sss, plan };
+            self.ceremony_run = Some(CeremonyRun::spawn_resume_rekey(env, vault, archive));
+            self.set_status("The last Re-key was not finished.");
+        } else {
+            let generation =
+                crate::helpers::next_share_generation(&self.disc.prior_sessions, sss.generation);
+            let plan = RekeyPlan { generation };
+            let env = Env { sss, plan };
+            self.ceremony_run = Some(CeremonyRun::spawn_rekey_shares(env, vault, archive));
+            self.set_status("RekeyShares ceremony started.");
+        }
         self.ceremony.state = CeremonyPhase::OperationSelect;
-        self.set_status("RekeyShares ceremony started.");
     }
 
     /// Start the KeyBackup ceremony.
@@ -629,7 +639,8 @@ impl App {
         ));
 
         let initial_report = format_report(&findings);
-        let has_hsm = self.hw.actor.is_some();
+        // Between two PINs there is no telling which shares open the HSM.
+        let has_hsm = self.hw.actor.is_some() && !self.rekey_unfinished();
         let disc_audit_bytes = self
             .disc
             .prior_sessions
@@ -687,6 +698,15 @@ impl App {
         self.ceremony_run = Some(CeremonyRun::spawn_validate_disc(env, vault, archive));
         self.ceremony.state = CeremonyPhase::OperationSelect;
         self.set_status("ValidateDisc ceremony started.");
+    }
+
+    /// A Re-key stopped half-way: the disc knows two sets of shares, and each
+    /// HSM has the PIN of one of them.
+    pub fn rekey_unfinished(&self) -> bool {
+        self.disc
+            .session_state
+            .as_ref()
+            .is_some_and(|s| s.pending_sss.is_some())
     }
 
     /// Build the disc/shuttle archive configuration from live disc state.
@@ -1114,6 +1134,9 @@ impl App {
             }
 
             // Ceremony operations
+            Action::SelectOperation(op) if self.rekey_unfinished() && op.uses_hsm_pin() => {
+                self.set_status("Not now: finish or undo the interrupted Re-key first, with [5].");
+            }
             Action::SelectOperation(op) => match op {
                 Operation::InitRoot => self.start_init_root(),
                 Operation::IssueCrl => self.start_issue_crl(),

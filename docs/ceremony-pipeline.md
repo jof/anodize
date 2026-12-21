@@ -87,8 +87,11 @@ Full PIN rotation — the HSM credential is replaced, not merely re-split. See [
 - **Quorum (old)**: reconstruct old PIN from existing custodian shares.
 - **Planning**: configure new custodians + threshold.
 - **Quorum (new)**: generate new random PIN, split, distribute, verify via round-trip.
-- **Execute**: `change_pin(old, new)` on primary HSM, propagate to all fleet backup HSMs.
-- **Export**: updated `STATE.JSON` (new commitments, `pin_verify_hash`, incremented `generation`) to disc.
+- **Prepare**: commit the new share details to disc, next to the current ones.
+- **Execute**: change the PIN on every fleet HSM and check the result.
+- **Export**: `STATE.JSON` with only the new share details to disc.
+
+If the last Re-key was interrupted, the same menu entry finishes or undoes it.
 
 ### MigrateDisc
 
@@ -132,10 +135,10 @@ The TUI has three top-level modes, switchable via a tab bar:
 Before any irreversible operation, an intent WAL session is committed to disc. The WAL contains:
 
 - Operation type and parameters
-- Old PIN hash (for rekey recovery)
-- Intermediate results
 
-If the ceremony machine crashes after the intent session but before the record session, the next boot detects the incomplete WAL and offers to resume. The disc always has a forensic record of what was attempted.
+The disc always has a forensic record of what was attempted. After an interruption, most operations are simply started again.
+
+RekeyShares is the exception, because it changes the PIN that all other operations need. It commits a third session, `-prepared`, between intent and record. If the record is missing, the next boot refuses operations that need an HSM until the Re-key is finished or undone. See [SSS & PIN Management](sss-pin-management.md#failure-recovery).
 
 ### Disc-before-shuttle invariant
 

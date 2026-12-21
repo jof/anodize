@@ -361,6 +361,12 @@ pub fn gather_banner_from(disc: &DiscContext, fingerprint: Option<&str>) -> Vec<
             "  PIN verify hash: {}...",
             &state.sss.pin_verify_hash[..16]
         ));
+        if let Some(pending) = &state.pending_sss {
+            lines.push(format!(
+                "  UNFINISHED RE-KEY to generation {}",
+                pending.generation
+            ));
+        }
         lines.push(format!(
             "  CRL number: {}  revocations: {}",
             state.crl_number,
@@ -385,6 +391,8 @@ pub fn gather_session_list_from(disc: &DiscContext) -> Vec<String> {
                 "intent"
             } else if s.dir_name.ends_with("-record") {
                 "record"
+            } else if s.dir_name.ends_with("-prepared") {
+                "new shares"
             } else {
                 ""
             };
@@ -486,6 +494,15 @@ pub fn gather_session_detail_pub(
                     &sss.pin_verify_hash[..8],
                     &sss.pin_verify_hash[56..]
                 ));
+                if let Some(pending) = &state.pending_sss {
+                    lines.push(format!(
+                        "    Unfinished Re-key: generation {}, {}-of-{}",
+                        pending.generation, pending.threshold, pending.total
+                    ));
+                    for c in &pending.custodians {
+                        lines.push(format!("      #{}: {}", c.index, c.name));
+                    }
+                }
                 lines.push(format!("    CRL number: {}", state.crl_number));
                 lines.push(format!("    Revocations: {}", state.revocation_list.len()));
                 for r in &state.revocation_list {
@@ -747,6 +764,7 @@ mod tests {
                         "f73b80fd9f9e0bfa08a38ddf04e1fb3b141c0a0da0722ccc53965c1b547e179a".into(),
                     share_commitments: vec![],
                 },
+                pending_sss: None,
                 revocation_list: vec![],
                 crl_number: 5,
                 last_audit_hash: "deadbeef".into(),

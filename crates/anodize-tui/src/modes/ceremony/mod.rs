@@ -92,11 +92,15 @@ impl CeremonyMode {
         } else {
             "  STATE.JSON: (blank disc)".into()
         };
-        vec![
-            String::new(),
-            disc_label,
-            state_label,
-            String::new(),
+        let mut lines = vec![String::new(), disc_label, state_label, String::new()];
+        if app.rekey_unfinished() {
+            lines.extend([
+                "  UNFINISHED RE-KEY: keep both the old and the new shares.".into(),
+                "  Press [5] to finish or undo it. Until then, only [5], [6] and [8] work.".into(),
+                String::new(),
+            ]);
+        }
+        lines.extend([
             "  [1]  Init root CA           (SSS PIN split + key generation)".into(),
             "  [2]  Sign intermediate CSR  (requires csr.der on shuttle)".into(),
             "  [3]  Revoke a certificate   (adds entry + issues new CRL)".into(),
@@ -107,7 +111,8 @@ impl CeremonyMode {
             "  [8]  Validate disc           (verify integrity + HSM audit)".into(),
             #[cfg(feature = "dev-burn")]
             "  [9]  Refresh disc            (seed session \u{2192} fresh start)".into(),
-        ]
+        ]);
+        lines
     }
 }
 

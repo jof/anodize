@@ -6,5 +6,6 @@
 
 mod ceremonies;
 mod compat;
+mod rekey;
 mod rig;
 mod yubihsm;

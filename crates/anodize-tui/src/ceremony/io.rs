@@ -125,9 +125,32 @@ pub struct InitRootPlan {
 }
 
 /// Re-key shares: rotate the HSM PIN and redistribute SSS shares.
-/// No plan data beyond `env.sss` (the current SSS metadata).
+/// `env.sss` are the current shares.
 #[derive(Debug, Clone)]
-pub struct RekeyPlan;
+pub struct RekeyPlan {
+    /// Generation number of the new shares. It is printed on the cards, so no
+    /// earlier Re-key may have used it, not even one that was undone.
+    pub generation: u64,
+}
+
+/// Finish or undo a Re-key that stopped half-way. `env.sss` are the shares from
+/// before it.
+#[derive(Debug, Clone)]
+pub struct ResumeRekeyPlan {
+    /// The shares it was changing over to.
+    pub pending: SssMetadata,
+    /// The current fleet, in case an HSM has to be dropped from it.
+    pub fleet: anodize_config::state::HsmFleet,
+}
+
+/// What one HSM of the fleet makes of a PIN.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PinCheck {
+    Accepted,
+    Rejected,
+    /// It could not be asked. This says nothing about its PIN.
+    Unavailable(String),
+}
 
 /// Plan for KeyBackup: pair or backup HSM keys between two devices.
 /// Discovery happens at runtime after the quorum reconstructs the PIN.
@@ -371,10 +394,21 @@ pub struct StateDelta {
     /// A fresh initial state for ceremonies that create state from scratch
     /// (e.g., InitRoot). The archive fills in `last_audit_hash`.
     pub fresh_state: Option<SessionState>,
-    /// Updated SSS metadata (e.g., after RekeyShares).
-    pub sss: Option<SssMetadata>,
+    /// A step of a Re-key.
+    pub sss: Option<SssChange>,
     /// Updated fleet (e.g., after KeyBackup enrolls a new device).
     pub fleet: Option<anodize_config::state::HsmFleet>,
+}
+
+/// What a Re-key does to the shares in STATE.JSON.
+#[derive(Debug, Clone)]
+pub enum SssChange {
+    /// These are about to replace the current shares.
+    Prepare(SssMetadata),
+    /// These are the current shares from now on.
+    Activate(SssMetadata),
+    /// The current shares stay; forget the prepared ones.
+    Abandon,
 }
 
 // ── typestate tokens ──────────────────────────────────────────────────────
@@ -400,6 +434,22 @@ impl IntentCommitted {
     }
     pub fn dir_name(&self) -> &str {
         &self.dir_name
+    }
+}
+
+/// Proof that the disc knows the shares a Re-key is changing over to.
+///
+/// Required by [`Vault::change_pin`]. If the PIN changed first and the disc
+/// could then not be written, no shares would open the CA any more: the disc
+/// would refuse the new ones and the HSM the old ones.
+#[derive(Debug)]
+pub struct RekeyPrepared {
+    _seal: (),
+}
+
+impl RekeyPrepared {
+    pub(crate) fn new() -> Self {
+        Self { _seal: () }
     }
 }
 
@@ -490,23 +540,22 @@ pub trait Vault {
         Err(Abort::new("bootstrap not supported by this vault"))
     }
 
-    /// Change the PIN on all backup/fleet HSMs (excluding the primary, which
-    /// the session already changed). On failure, rolls the changed backups back
-    /// to `old_pin` and reports any that are stuck; the caller rolls back the
-    /// primary. Returns device IDs changed.
-    fn change_pin_fleet(
-        &self,
-        _old_pin: &Pin,
-        _new_pin: &Pin,
-        _primary_device_id: &str,
-    ) -> Result<Vec<String>, Abort> {
-        // Default: no fleet, nothing to do.
-        Ok(Vec::new())
+    /// Try `pin` on every active HSM of the fleet. Returns each device ID with
+    /// the result.
+    fn check_pin(&self, _pin: &Pin) -> Result<Vec<(String, PinCheck)>, Abort> {
+        Err(Abort::new("check_pin not supported by this vault"))
     }
 
-    /// Verify that `old_pin` is rejected on every active fleet device.
-    fn verify_pin_rejected(&self, _old_pin: &Pin) -> Result<(), Abort> {
-        Ok(())
+    /// Change the PIN of one HSM. Requires proof that the disc knows both sets
+    /// of shares, so that whichever PIN the device ends up with can be used.
+    fn change_pin(
+        &self,
+        _prepared: &RekeyPrepared,
+        _device_id: &str,
+        _from: &Pin,
+        _to: &Pin,
+    ) -> Result<(), Abort> {
+        Err(Abort::new("change_pin not supported by this vault"))
     }
 
     /// Discover devices/tokens available for backup operations.
@@ -575,11 +624,6 @@ pub trait Session {
         None
     }
 
-    /// Change the PIN on this session's HSM device.
-    fn change_pin(&mut self, _old_pin: &Pin, _new_pin: &Pin) -> Result<(), Abort> {
-        Err(Abort::new("change_pin not supported by this session"))
-    }
-
     /// Fetch the HSM's internal audit log. Returns `Err` for backends without
     /// an internal audit log (e.g. SoftHSM/PKCS#11).
     fn get_hsm_audit_log(&mut self) -> Result<HsmAuditLog, Abort> {
@@ -593,6 +637,26 @@ pub trait Session {
 pub trait Archive {
     /// Burn the intent WAL session. Crash-safe commit point.
     fn commit_intent(&mut self, event: IntentEvent) -> Result<IntentCommitted, Abort>;
+
+    /// Fail unless the disc has room for `sessions` more.
+    fn require_room(&self, _sessions: u16) -> Result<(), Abort> {
+        Ok(())
+    }
+
+    /// Burn the shares a Re-key is changing over to, next to the current ones.
+    fn commit_prepared(
+        &mut self,
+        _intent: &IntentCommitted,
+        _pending: &SssMetadata,
+    ) -> Result<RekeyPrepared, Abort> {
+        Err(Abort::new("commit_prepared not supported"))
+    }
+
+    /// The same proof for a Re-key that an earlier ceremony prepared. Fails if
+    /// the disc has none.
+    fn already_prepared(&self, _intent: &IntentCommitted) -> Result<RekeyPrepared, Abort> {
+        Err(Abort::new("already_prepared not supported"))
+    }
 
     /// Burn the record session. Requires proof the intent was committed.
     fn commit_record(

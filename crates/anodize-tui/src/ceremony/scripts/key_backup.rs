@@ -255,14 +255,14 @@ fn format_target(i: usize, t: &BackupTarget, skip: Option<usize>) -> String {
 }
 
 /// Build an updated fleet with the destination device enrolled (if not already
-/// present). Returns `None` if no fleet change is needed.
+/// active). A device that was removed earlier is enrolled again. Returns `None`
+/// if no fleet change is needed.
 fn build_fleet_update(env: &Env<KeyBackupPlan>, dst: &BackupTarget) -> Option<HsmFleet> {
     let base_fleet = &env.plan.base_fleet;
-    let already = base_fleet
-        .devices
-        .iter()
-        .any(|d| d.device_id == dst.identifier);
-    if already {
+    if base_fleet
+        .active_device_ids()
+        .contains(&dst.identifier.as_str())
+    {
         return None;
     }
     let now = {
@@ -272,6 +272,7 @@ fn build_fleet_update(env: &Env<KeyBackupPlan>, dst: &BackupTarget) -> Option<Hs
         format!("{}Z", d.as_secs())
     };
     let mut fleet = base_fleet.clone();
+    fleet.devices.retain(|d| d.device_id != dst.identifier);
     fleet.devices.push(HsmDevice {
         device_id: dst.identifier.clone(),
         model: dst.description.clone(),
@@ -292,6 +293,32 @@ fn build_fleet_update(env: &Env<KeyBackupPlan>, dst: &BackupTarget) -> Option<Hs
 mod tests {
     use super::*;
     use crate::ceremony::scripts::init_root::tests::{FakeArchive, FakeOperator, FakeSession};
+
+    /// A Re-key may have dropped an HSM that turned up again later.
+    #[test]
+    fn a_removed_device_can_be_enrolled_again() {
+        let mut env = sample_env();
+        let dst = BackupTarget {
+            identifier: "HSM-B".into(),
+            description: "test".into(),
+            needs_bootstrap: false,
+            has_wrap_key: true,
+            has_signing_key: false,
+        };
+        let fleet = build_fleet_update(&env, &dst).unwrap();
+        env.plan.base_fleet = fleet;
+        assert!(build_fleet_update(&env, &dst).is_none());
+
+        let device = env.plan.base_fleet.devices.last_mut().unwrap();
+        device.status = HsmDeviceStatus::Removed {
+            at: "1Z".into(),
+            reason: "lost".into(),
+        };
+        let fleet = build_fleet_update(&env, &dst).unwrap();
+        let ours = fleet.devices.iter().filter(|d| d.device_id == "HSM-B");
+        assert_eq!(ours.count(), 1);
+        assert!(fleet.active_device_ids().contains(&"HSM-B"));
+    }
 
     /// Vault that supports login + backup discovery/pair/backup.
     struct BackupVault {

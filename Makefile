@@ -673,6 +673,7 @@ lint: ## Run clippy lints
 
 test: ## Run tests
 	cargo test --all -- --test-threads=1
+	cargo test -p anodize-sss --features recover-bin --bin anodize-recover
 
 deny: ## Run cargo-deny checks
 	cargo deny check

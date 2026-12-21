@@ -176,6 +176,25 @@ pub fn next_crl_number_from_sessions(sessions: &[SessionEntry]) -> u64 {
     last + 1
 }
 
+/// Generation number for the shares of the next Re-key: one more than any that
+/// was ever handed out, whether or not that Re-key was completed. Custodians
+/// tell their cards apart by this number.
+pub fn next_share_generation(sessions: &[SessionEntry], current: u64) -> u64 {
+    let logged = sessions
+        .iter()
+        .flat_map(|s| &s.files)
+        .filter(|f| f.name == "AUDIT.LOG")
+        .flat_map(|f| f.data.split(|&b| b == b'\n'))
+        .filter_map(|line| serde_json::from_slice::<anodize_audit::Record>(line).ok())
+        .filter(|r| r.event.starts_with("sss.rekey"))
+        .flat_map(|r| {
+            ["generation", "new_generation"].map(|k| r.op_data.get(k).and_then(|v| v.as_u64()))
+        })
+        .flatten()
+        .max();
+    current.max(logged.unwrap_or(0)) + 1
+}
+
 /// Verify the audit hash chain within each disc session independently.
 pub fn verify_audit_chain(sessions: &[SessionEntry]) -> bool {
     for session in sessions.iter() {
@@ -642,6 +661,41 @@ pub(crate) mod tests {
         )];
         let result = gather_cert_list_from_sessions(&sessions, &[]);
         assert!(result.is_empty());
+    }
+
+    #[test]
+    fn share_generations_are_never_used_twice() {
+        let log = |events: &[(&str, serde_json::Value)]| {
+            let data = events
+                .iter()
+                .map(|(event, op_data)| {
+                    serde_json::json!({
+                        "seq": 0, "timestamp": "", "event": event, "op_data": op_data,
+                        "prev_hash": "", "entry_hash": "",
+                    })
+                    .to_string()
+                        + "\n"
+                })
+                .collect::<String>();
+            vec![make_session(
+                "s",
+                vec![IsoFile {
+                    name: "AUDIT.LOG".into(),
+                    data: data.into_bytes(),
+                }],
+            )]
+        };
+        let v = |s: &str| serde_json::from_str::<serde_json::Value>(s).unwrap();
+        assert_eq!(next_share_generation(&[], 1), 2);
+        // Intents of earlier releases only name the old generation.
+        let old = [("sss.rekey.intent", v(r#"{"old_generation":1}"#))];
+        assert_eq!(next_share_generation(&log(&old), 1), 2);
+        let handed_out = [("sss.rekey.intent", v(r#"{"new_generation":2}"#))];
+        assert_eq!(next_share_generation(&log(&handed_out), 1), 3);
+        let undone = [("sss.rekey.abandoned", v(r#"{"generation":4}"#))];
+        assert_eq!(next_share_generation(&log(&undone), 1), 5);
+        let unrelated = [("crl.issue", v(r#"{"generation":9}"#))];
+        assert_eq!(next_share_generation(&log(&unrelated), 1), 2);
     }
 
     #[test]

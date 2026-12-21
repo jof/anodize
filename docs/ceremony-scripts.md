@@ -27,8 +27,8 @@ A script is generic over four traits, defined in `ceremony/io.rs`. These are the
 | Trait | Role | Key methods |
 |---|---|---|
 | `Operator` | The human in the loop | `choose`, `confirm`, `collect_quorum`, `reconfirm_clock`, `prompt_text`, `note` |
-| `Vault` → `Session` | The HSM | `login(pin) -> Session`; `Session::issue_crl`, `sign_intermediate`, `record_audit_seq` |
-| `Archive` | Write-once disc + shuttle USB | `commit_intent`, `commit_record`, `export_shuttle` |
+| `Vault` → `Session` | The HSM | `login(pin) -> Session`; `Session::issue_crl`, `sign_intermediate`, `record_audit_seq`; `check_pin` and `change_pin` for the whole fleet |
+| `Archive` | Write-once disc + shuttle USB | `commit_intent`, `commit_prepared`, `commit_record`, `export_shuttle` |
 | `Env<P>` | Read-only inputs | `sss` metadata + the operation's `plan: P`, both computed before the ceremony starts |
 
 Every fallible method returns `Result<_, Abort>`. Because `Session` logs out and
@@ -78,6 +78,9 @@ security invariants:
 - **Intent before anything irreversible** — `arc.commit_intent(...)` precedes
   `vault.login(...)` / signing. The intent WAL records the *attempt* before the
   HSM is touched, so a crash is always recoverable.
+- **New shares on disc before a new PIN** — `vault.change_pin(...)` takes the
+  `RekeyPrepared` token, which only `commit_prepared(...)` returns, or
+  `already_prepared(...)` if the disc holds the shares from an earlier attempt.
 - **Unlock before HSM touch** — `op.collect_quorum(...)?` precedes
   `vault.login(pin)?`.
 - **Record after signing, shuttle last** — `commit_record(...)` then

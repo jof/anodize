@@ -22,8 +22,8 @@ use crate::media::SessionEntry;
 use super::adapters::{DiscArchive, HsmVault};
 use super::harness::{Bridge, CeremonyHandle, ChannelOperator};
 use super::io::{
-    Archive, CrlPlan, Env, InitRootPlan, KeyBackupPlan, MigrateDiscPlan, RekeyPlan, RevokePlan,
-    SignCsrPlan, ValidateDiscPlan,
+    Archive, CrlPlan, Env, InitRootPlan, KeyBackupPlan, MigrateDiscPlan, RekeyPlan,
+    ResumeRekeyPlan, RevokePlan, SignCsrPlan, ValidateDiscPlan,
 };
 use super::prompt::Prompt;
 use super::scripts::init_root::init_root;
@@ -31,6 +31,7 @@ use super::scripts::issue_crl::issue_crl;
 use super::scripts::key_backup::key_backup;
 use super::scripts::migrate_disc::migrate_disc;
 use super::scripts::rekey_shares::rekey_shares;
+use super::scripts::resume_rekey::resume_rekey;
 use super::scripts::revoke_cert::revoke_cert;
 use super::scripts::sign_csr::sign_csr;
 use super::scripts::validate_disc::validate_disc;
@@ -277,6 +278,43 @@ impl CeremonyRun {
         });
 
         Self::from_handle(handle, share_input)
+    }
+
+    /// Spawn the ceremony that finishes or undoes an interrupted Re-key.
+    pub fn spawn_resume_rekey(
+        env: Env<ResumeRekeyPlan>,
+        vault: VaultConfig,
+        archive: ArchiveConfig,
+    ) -> Self {
+        let handle = CeremonyHandle::spawn(move |bridge| {
+            let mut op = ChannelOperator::new(&bridge);
+            let mut hsm = HsmVault::new(
+                vault.backend,
+                vault.token_label,
+                vault.key_label,
+                vault.fleet_ids,
+            );
+            let mut arc = DiscArchive::new(
+                &bridge,
+                archive.dev,
+                archive.prior_sessions,
+                archive.shuttle_mount,
+                archive.staging,
+                archive.mount_table,
+                archive.profile_bytes,
+                archive.timestamp,
+                archive.sessions_remaining,
+                archive.base_state,
+            );
+            let result = resume_rekey(&env, &mut op, &mut hsm, &mut arc);
+            write_ceremony_log(&bridge, &mut arc);
+            match result {
+                Ok(outcome) => Prompt::Done(outcome),
+                Err(abort) => Prompt::Aborted(abort.0),
+            }
+        });
+
+        Self::from_handle(handle, None)
     }
 
     /// Spawn the KeyBackup ceremony.
@@ -553,7 +591,8 @@ impl CeremonyRun {
                     si.verify_all = true;
                     self.share_input = Some(si);
                 }
-                Prompt::CollectShares { sss } if self.share_input.is_none() => {
+                // Always start empty: a script may ask for two different quorums.
+                Prompt::CollectShares { sss } => {
                     self.share_input = Some(ShareInput::new(sss.clone(), 32));
                 }
                 _ => {}

@@ -20,15 +20,17 @@ use secrecy::SecretString;
 use super::harness::Bridge;
 use super::io::{
     Abort, Archive, BackupResult, BackupTarget, CrlPlan, DeviceInfo, HsmAuditEntry, HsmAuditLog,
-    IntentCommitted, IntentEvent, IntermediateReq, MigrationFile, Pin, RecordCommitted,
-    RecordSession, RootCertParams, Session, SignedCert, SignedCrl, Timestamp, Vault,
+    IntentCommitted, IntentEvent, IntermediateReq, MigrationFile, Pin, PinCheck, RecordCommitted,
+    RecordSession, RekeyPrepared, RootCertParams, Session, SignedCert, SignedCrl, SssChange,
+    StateDelta, Timestamp, Vault,
 };
 use super::prompt::Prompt;
 use crate::media::{self, BurnProgress, IsoFile, SessionEntry};
 use anodize_audit::{genesis_hash, AuditLog};
-use anodize_config::state::{SessionState, STATE_FILENAME};
+use anodize_config::state::{SessionState, SssMetadata, STATE_FILENAME};
 use anodize_hsm::{
-    create_backend, create_inventory, open_session_any_recognized, HsmActor, SlotTokenInfo,
+    create_backend, create_inventory, open_session_any_recognized, HsmActor, HsmError,
+    SlotTokenInfo,
 };
 
 /// Real HSM-backed [`Vault`]. Holds just enough config to log in; the
@@ -58,24 +60,26 @@ impl HsmVault {
 }
 
 impl HsmVault {
-    /// Roll back already-changed backup devices to the old PIN. Returns the
-    /// devices that could not be rolled back.
-    fn rollback_backup_pins(
-        backup: &dyn anodize_hsm::HsmBackup,
-        changed: &[String],
-        current_pin: &SecretString,
-        target_pin: &SecretString,
-    ) -> Vec<String> {
-        let mut stuck = Vec::new();
-        for id in changed {
-            if let Err(e) = backup.change_pin_on_device(id, current_pin, target_pin) {
-                tracing::error!(device = %id, "rollback backup PIN failed: {e}");
-                stuck.push(id.clone());
-            } else {
-                tracing::info!(device = %id, "rolled back backup PIN");
-            }
+    /// Every HSM that holds the CA key and answers to the ceremony PIN.
+    fn device_ids(&self) -> Result<Vec<String>, Abort> {
+        let ids = if !self.fleet_ids.is_empty() {
+            self.fleet_ids.clone()
+        } else if self.backend == HsmBackendKind::Softhsm {
+            vec![self.token_label.clone()]
+        } else {
+            // No fleet on record: every connected device that is in use.
+            create_inventory(self.backend)
+                .and_then(|i| i.enumerate_devices())
+                .map_err(|e| Abort::new(format!("HSM inventory: {e}")))?
+                .into_iter()
+                .filter(|d| d.auth_state != "factory-default")
+                .map(|d| d.serial)
+                .collect()
+        };
+        if ids.is_empty() {
+            return Err(Abort::new("No HSM found"));
         }
-        stuck
+        Ok(ids)
     }
 }
 
@@ -122,8 +126,6 @@ impl Vault for HsmVault {
         Ok(Box::new(HsmSession {
             actor: HsmActor::spawn(hsm),
             key_label: self.key_label.clone(),
-            // RekeyShares relies on this to skip the primary when it changes the
-            // PIN on the rest of the fleet.
             device: Some(DeviceInfo {
                 device_id,
                 model: format!("{:?}", self.backend),
@@ -168,74 +170,37 @@ impl Vault for HsmVault {
         }))
     }
 
-    fn change_pin_fleet(
-        &self,
-        old_pin: &Pin,
-        new_pin: &Pin,
-        primary_device_id: &str,
-    ) -> Result<Vec<String>, Abort> {
-        let backup_impl = anodize_hsm::create_backup(self.backend)
-            .map_err(|e| Abort::new(format!("Backup backend init: {e}")))?;
-
-        let mut changed: Vec<String> = Vec::new();
-        for device_id in &self.fleet_ids {
-            if device_id == primary_device_id {
-                continue;
-            }
-            tracing::info!(device = %device_id, "RekeyShares: changing PIN on fleet HSM");
-            match backup_impl.change_pin_on_device(device_id, old_pin, new_pin) {
-                Ok(()) => {
-                    changed.push(device_id.clone());
-                    tracing::info!(device = %device_id, "RekeyShares: fleet HSM PIN changed");
-                }
-                Err(e) => {
-                    tracing::error!(
-                        device = %device_id,
-                        "RekeyShares: fleet PIN change failed: {e}, initiating rollback"
-                    );
-                    let stuck =
-                        Self::rollback_backup_pins(&*backup_impl, &changed, new_pin, old_pin);
-                    // The caller owns the primary's session and rolls it back.
-                    let backups = if stuck.is_empty() {
-                        "every backup HSM is on the old PIN".to_string()
-                    } else {
-                        format!("backup HSMs STUCK on the NEW PIN: {}", stuck.join(", "))
-                    };
-                    return Err(Abort::new(format!("{device_id}: {e} ({backups})")));
-                }
-            }
-        }
-        if !changed.is_empty() {
-            tracing::info!(count = changed.len(), devices = ?changed, "fleet PIN propagation complete");
-        }
-        Ok(changed)
+    fn check_pin(&self, pin: &Pin) -> Result<Vec<(String, PinCheck)>, Abort> {
+        let backend =
+            create_backend(self.backend).map_err(|e| Abort::new(format!("HSM backend: {e}")))?;
+        Ok(self
+            .device_ids()?
+            .into_iter()
+            .map(|id| {
+                let check = match backend.open_session_by_id(&id, pin) {
+                    Ok(_) => PinCheck::Accepted,
+                    Err(HsmError::PinRejected(_)) => PinCheck::Rejected,
+                    Err(e) => PinCheck::Unavailable(e.to_string()),
+                };
+                tracing::info!(device = %id, ?check, "PIN check");
+                (id, check)
+            })
+            .collect())
     }
 
-    fn verify_pin_rejected(&self, old_pin: &Pin) -> Result<(), Abort> {
-        if self.fleet_ids.is_empty() {
-            return Ok(());
-        }
-        let backend = create_backend(self.backend)
-            .map_err(|e| Abort::new(format!("HSM backend for old-PIN check: {e}")))?;
-        for device_id in &self.fleet_ids {
-            match backend.open_session_by_id(device_id, old_pin) {
-                Ok(_) => {
-                    tracing::error!(device = %device_id, "old PIN still accepted!");
-                    return Err(Abort::new(format!(
-                        "CRITICAL: old PIN still accepted by fleet device {device_id}. \
-                         The PIN rotation may not have taken effect."
-                    )));
-                }
-                Err(_) => {
-                    tracing::info!(device = %device_id, "old PIN correctly rejected");
-                }
-            }
-        }
-        tracing::info!(
-            count = self.fleet_ids.len(),
-            "old PIN rejected on all fleet devices"
-        );
-        Ok(())
+    fn change_pin(
+        &self,
+        _prepared: &RekeyPrepared,
+        device_id: &str,
+        from: &Pin,
+        to: &Pin,
+    ) -> Result<(), Abort> {
+        anodize_hsm::create_backup(self.backend)
+            .and_then(|b| b.change_pin_on_device(device_id, from, to))
+            .map_err(|e| {
+                tracing::error!(device = %device_id, "PIN change failed: {e}");
+                Abort::new(format!("PIN change failed: {e}"))
+            })
     }
 
     fn discover_backup_targets(&self, pin: &Pin) -> Result<Vec<BackupTarget>, Abort> {
@@ -447,20 +412,6 @@ impl Session for HsmSession {
                 None
             }
         }
-    }
-
-    fn change_pin(&mut self, old_pin: &Pin, new_pin: &Pin) -> Result<(), Abort> {
-        use anodize_hsm::Hsm as _;
-        // Drain the audit log first — YubiHSM force-audit mode blocks all
-        // operations once the 62-entry ring buffer is full.
-        if let Ok(snapshot) = self.actor.get_audit_log() {
-            if let Some(last) = snapshot.entries.last() {
-                let _ = self.actor.drain_audit_log(last.item);
-            }
-        }
-        self.actor
-            .change_pin(old_pin, new_pin)
-            .map_err(|e| Abort::new(format!("HSM change_pin failed: {e}")))
     }
 
     fn get_hsm_audit_log(&mut self) -> Result<HsmAuditLog, Abort> {
@@ -786,8 +737,14 @@ fn assemble_record_session(
                 if let Some(seq) = delta.hsm_log_seq {
                     s.last_hsm_log_seq = Some(seq);
                 }
-                if let Some(ref sss) = delta.sss {
-                    s.sss = sss.clone();
+                match &delta.sss {
+                    Some(SssChange::Prepare(new)) => s.pending_sss = Some(new.clone()),
+                    Some(SssChange::Activate(new)) => {
+                        s.sss = new.clone();
+                        s.pending_sss = None;
+                    }
+                    Some(SssChange::Abandon) => s.pending_sss = None,
+                    None => {}
                 }
                 if let Some(ref fleet) = delta.fleet {
                     s.fleet = fleet.clone();
@@ -843,6 +800,53 @@ impl Archive for DiscArchive<'_> {
         let dir = self.burn(session)?;
         self.bridge.log(format!("Intent committed: {dir}"));
         Ok(IntentCommitted::new(dir))
+    }
+
+    fn require_room(&self, sessions: u16) -> Result<(), Abort> {
+        match self.sessions_remaining {
+            Some(left) if left < sessions => Err(Abort::new(format!(
+                "This needs room for {sessions} more sessions, but the disc only has {left}. \
+                 Migrate to a new disc first."
+            ))),
+            _ => Ok(()),
+        }
+    }
+
+    fn commit_prepared(
+        &mut self,
+        _intent: &IntentCommitted,
+        pending: &SssMetadata,
+    ) -> Result<RekeyPrepared, Abort> {
+        if self.base_state.is_none() {
+            return Err(Abort::new("No STATE.JSON to add the new shares to"));
+        }
+        self.bridge.log("Committing the new shares…");
+        let mut session = assemble_record_session(
+            &self.staging,
+            self.timestamp,
+            self.base_state.as_ref(),
+            &RecordSession::single(
+                "sss.rekey.prepared",
+                super::scripts::rekey_shares::shares_event(pending),
+                Vec::new(),
+                Some(StateDelta {
+                    sss: Some(SssChange::Prepare(pending.clone())),
+                    ..Default::default()
+                }),
+            ),
+        )?;
+        // Sorts after "-intent" and before "-record", which share its timestamp.
+        session.dir_name = media::session_dir_name(self.timestamp) + "-prepared";
+        let dir = self.burn(session)?;
+        self.bridge.log(format!("New shares committed: {dir}"));
+        Ok(RekeyPrepared::new())
+    }
+
+    fn already_prepared(&self, _intent: &IntentCommitted) -> Result<RekeyPrepared, Abort> {
+        match &self.base_state {
+            Some(s) if s.pending_sss.is_some() => Ok(RekeyPrepared::new()),
+            _ => Err(Abort::new("The disc has no unfinished Re-key")),
+        }
     }
 
     fn commit_record(
@@ -940,7 +944,7 @@ impl Archive for DiscArchive<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ceremony::io::{Artifact, StateDelta};
+    use crate::ceremony::io::Artifact;
 
     fn tmpdir(tag: &str) -> PathBuf {
         let nanos = SystemTime::now()
@@ -1062,6 +1066,7 @@ mod tests {
                 pin_verify_hash: "ab".repeat(32),
                 share_commitments: vec!["c1".into(), "c2".into()],
             },
+            pending_sss: None,
             revocation_list: vec![],
             crl_number: 1,
             last_audit_hash: "old-hash".into(),

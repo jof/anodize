@@ -13,6 +13,23 @@ pub enum Operation {
     RefreshDisc,
 }
 
+impl Operation {
+    /// True if it needs an HSM to accept the PIN behind the current shares.
+    /// Re-key is not among them: it is what deals with a change of PIN.
+    pub fn uses_hsm_pin(&self) -> bool {
+        match self {
+            Self::InitRoot
+            | Self::SignCsr
+            | Self::RevokeCert
+            | Self::IssueCrl
+            | Self::KeyBackup => true,
+            Self::RekeyShares | Self::MigrateDisc | Self::ValidateDisc => false,
+            #[cfg(feature = "dev-burn")]
+            Self::RefreshDisc => false,
+        }
+    }
+}
+
 /// All possible actions in the app. Events produce Actions; update() consumes them.
 /// An Action can chain into another Action (returned from update()).
 #[derive(Debug)]

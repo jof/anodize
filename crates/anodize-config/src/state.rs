@@ -31,6 +31,11 @@ pub struct SessionState {
     pub root_cert_der_b64: String,
     /// Shamir's Secret Sharing metadata (absent before root-init).
     pub sss: SssMetadata,
+    /// The shares a Re-key is changing over to. Present from before the first
+    /// HSM gets the new PIN until the Re-key is finished or undone. Meanwhile
+    /// each HSM has either the PIN behind `sss` or the one behind this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_sss: Option<SssMetadata>,
     /// Current revocation list (empty before any revocations).
     #[serde(default)]
     pub revocation_list: Vec<RevocationEntry>,
@@ -132,6 +137,56 @@ impl HsmFleet {
 
 // ── Validation ──────────────────────────────────────────────────────────────
 
+impl SssMetadata {
+    /// Validate internal consistency.
+    pub fn validate(&self) -> Result<(), StateValidationError> {
+        if self.threshold < 2 {
+            return Err(StateValidationError::SssInvalid(
+                "threshold must be >= 2".into(),
+            ));
+        }
+        if self.total < self.threshold {
+            return Err(StateValidationError::SssInvalid(
+                "total must be >= threshold".into(),
+            ));
+        }
+        if self.custodians.len() != self.total as usize {
+            return Err(StateValidationError::SssInvalid(format!(
+                "custodian count {} != total {}",
+                self.custodians.len(),
+                self.total
+            )));
+        }
+        if self.share_commitments.len() != self.total as usize {
+            return Err(StateValidationError::SssInvalid(format!(
+                "commitment count {} != total {}",
+                self.share_commitments.len(),
+                self.total
+            )));
+        }
+
+        // Custodian indices should be 1..=total, unique
+        let mut seen = vec![false; 256];
+        for c in &self.custodians {
+            if c.index == 0 || c.index > self.total {
+                return Err(StateValidationError::SssInvalid(format!(
+                    "custodian {:?} index {} out of range 1..={}",
+                    c.name, c.index, self.total
+                )));
+            }
+            if seen[c.index as usize] {
+                return Err(StateValidationError::SssInvalid(format!(
+                    "duplicate custodian index {}",
+                    c.index
+                )));
+            }
+            seen[c.index as usize] = true;
+        }
+
+        Ok(())
+    }
+}
+
 impl SessionState {
     /// Validate internal consistency of the state.
     pub fn validate(&self) -> Result<(), StateValidationError> {
@@ -147,51 +202,16 @@ impl SessionState {
             return Err(StateValidationError::InvalidHash("root_cert_sha256".into()));
         }
 
-        // SSS consistency
-        let sss = &self.sss;
-        if sss.threshold < 2 {
-            return Err(StateValidationError::SssInvalid(
-                "threshold must be >= 2".into(),
-            ));
-        }
-        if sss.total < sss.threshold {
-            return Err(StateValidationError::SssInvalid(
-                "total must be >= threshold".into(),
-            ));
-        }
-        if sss.custodians.len() != sss.total as usize {
-            return Err(StateValidationError::SssInvalid(format!(
-                "custodian count {} != total {}",
-                sss.custodians.len(),
-                sss.total
-            )));
-        }
-        if sss.share_commitments.len() != sss.total as usize {
-            return Err(StateValidationError::SssInvalid(format!(
-                "commitment count {} != total {}",
-                sss.share_commitments.len(),
-                sss.total
-            )));
-        }
-
-        // Custodian indices should be 1..=total, unique
-        let mut seen = vec![false; 256];
-        for c in &sss.custodians {
-            if c.index == 0 || c.index > sss.total {
+        self.sss.validate()?;
+        if let Some(pending) = &self.pending_sss {
+            pending.validate()?;
+            if pending.generation <= self.sss.generation {
                 return Err(StateValidationError::SssInvalid(format!(
-                    "custodian {:?} index {} out of range 1..={}",
-                    c.name, c.index, sss.total
+                    "pending generation {} is not newer than generation {}",
+                    pending.generation, self.sss.generation
                 )));
             }
-            if seen[c.index as usize] {
-                return Err(StateValidationError::SssInvalid(format!(
-                    "duplicate custodian index {}",
-                    c.index
-                )));
-            }
-            seen[c.index as usize] = true;
         }
-
         Ok(())
     }
 
@@ -253,6 +273,7 @@ mod tests {
                 pin_verify_hash: "b".repeat(64),
                 share_commitments: vec!["c".repeat(64), "d".repeat(64), "e".repeat(64)],
             },
+            pending_sss: None,
             revocation_list: vec![],
             crl_number: 0,
             last_audit_hash: "f".repeat(64),
@@ -278,6 +299,62 @@ mod tests {
         assert_eq!(parsed.version, STATE_VERSION);
         assert_eq!(parsed.sss.custodians.len(), 3);
         assert_eq!(parsed.sss.custodians[0].name, "Alice");
+    }
+
+    /// A disc without a Re-key in progress must look the way it always has.
+    #[test]
+    fn pending_shares_are_only_written_when_there_are_any() {
+        let mut state = example_state();
+        assert!(!String::from_utf8(state.to_json())
+            .unwrap()
+            .contains("pending_sss"));
+
+        let mut pending = state.sss.clone();
+        pending.generation = 2;
+        state.pending_sss = Some(pending);
+        let parsed = SessionState::from_json(&state.to_json()).unwrap();
+        assert_eq!(parsed.pending_sss.unwrap().generation, 2);
+        assert_eq!(parsed.sss.generation, 1);
+    }
+
+    /// Exactly what a disc says while a Re-key is in progress. Such a disc can
+    /// come back years later, so this has to stay readable.
+    #[test]
+    fn a_state_with_a_rekey_in_progress_stays_readable() {
+        let hash = "a".repeat(64);
+        let shares = |generation: u64, names: [&str; 2]| {
+            format!(
+                r#"{{"generation":{generation},"threshold":2,"total":2,
+                "custodians":[{{"name":"{}","index":1}},{{"name":"{}","index":2}}],
+                "pin_verify_hash":"{hash}","share_commitments":["{hash}","{hash}"]}}"#,
+                names[0], names[1]
+            )
+        };
+        let json = format!(
+            r#"{{"version":1,"root_cert_sha256":"{hash}","root_cert_der_b64":"MII",
+            "sss":{},"pending_sss":{},"revocation_list":[],"crl_number":3,
+            "last_audit_hash":"{hash}","fleet":{{"devices":[]}}}}"#,
+            shares(1, ["Alice", "Bob"]),
+            shares(3, ["Dan", "Erin"]),
+        );
+        let state = SessionState::from_json(json.as_bytes()).unwrap();
+        assert_eq!(state.sss.custodians[0].name, "Alice");
+        let pending = state.pending_sss.unwrap();
+        assert_eq!((pending.generation, pending.threshold), (3, 2));
+        assert_eq!(pending.custodians[1].name, "Erin");
+    }
+
+    #[test]
+    fn bad_pending_shares_rejected() {
+        let mut state = example_state();
+        state.pending_sss = Some(state.sss.clone());
+        assert!(state.validate().is_err(), "generation must be newer");
+
+        let mut pending = state.sss.clone();
+        pending.generation = 2;
+        pending.custodians.pop();
+        state.pending_sss = Some(pending);
+        assert!(state.validate().is_err(), "custodian missing");
     }
 
     #[test]

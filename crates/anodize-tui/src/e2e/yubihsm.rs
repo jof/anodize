@@ -54,16 +54,7 @@ fn rekey_reaches_every_hsm() {
     rig.setup_blank_disc();
     let old = rig.init_root(&["Alice", "Bob"], 2);
     rig.back_to_menu();
-    for action in ['1', '2'] {
-        rig.on("Select Operation", '7');
-        rig.enter_shares(&old);
-        rig.on("Select SOURCE device", '1');
-        rig.on("Select DESTINATION device", '2');
-        rig.on("Device Overview", '1');
-        rig.on("Choose Action", action);
-        rig.on("Confirm HSM Operation", '1');
-        rig.back_to_menu();
-    }
+    rig.back_up_key(&old);
 
     rig.on("Select Operation", '5');
     rig.on("Re-key Shares", '1');

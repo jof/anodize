@@ -409,6 +409,47 @@ impl Rig {
         self.on("Clock Re-confirm", '1');
     }
 
+    /// Copy the signing key from the first HSM to the second, which joins the
+    /// fleet.
+    #[track_caller]
+    pub fn back_up_key(&mut self, quorum: &[Card]) {
+        for action in ['1', '2'] {
+            self.on("Select Operation", '7');
+            self.enter_shares(quorum);
+            self.on("Select SOURCE device", '1');
+            self.on("Select DESTINATION device", '2');
+            self.on("Device Overview", '1');
+            self.on("Choose Action", action);
+            self.on("Confirm HSM Operation", '1');
+            self.back_to_menu();
+        }
+    }
+
+    /// Leave an aborted ceremony and go back through the disc check. Returns
+    /// the screen with the reason, unwrapped into one line.
+    #[track_caller]
+    pub fn back_from_abort(&mut self) -> String {
+        let screen = self.wait("Ceremony Aborted");
+        self.key(KeyCode::Esc);
+        self.on("Disc ready in", '1');
+        self.wait("Select Operation");
+        let words: Vec<_> = screen
+            .split(|c: char| c.is_whitespace() || c == '│')
+            .filter(|w| !w.is_empty())
+            .collect();
+        words.join(" ")
+    }
+
+    /// Issue a CRL, which takes a working HSM, disc and quorum.
+    #[track_caller]
+    pub fn issue_crl(&mut self, quorum: &[Card]) {
+        self.on("Select Operation", '4');
+        self.on("Sign and write CRL", '1');
+        self.unlock(quorum);
+        self.wait("CRL #");
+        self.wait("Ceremony Complete");
+    }
+
     /// Sign the only CSR on the shuttle with the first profile.
     #[track_caller]
     pub fn sign_csr(&mut self, quorum: &[Card]) {

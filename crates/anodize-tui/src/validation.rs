@@ -67,6 +67,7 @@ pub fn validate_sessions(sessions: &[SessionEntry], profile: Option<&[u8]>) -> V
     findings.extend(validate_state_consistency(&snapshots));
     if let Some(last) = sessions.last() {
         findings.extend(check_signatures(last));
+        findings.extend(check_rekey(last));
     }
     findings
 }
@@ -155,6 +156,21 @@ fn check_genesis(snapshots: &[SessionSnapshot], profile: &[u8]) -> Option<Findin
             ),
         )
     })
+}
+
+/// A Re-key that stopped half-way needs somebody to finish or undo it.
+fn check_rekey(newest: &SessionEntry) -> Option<Finding> {
+    let state = SessionState::from_json(file(newest, STATE_FILENAME)?).ok()?;
+    let pending = state.pending_sss?;
+    Some(finding(
+        Severity::Warn,
+        "state.rekey_unfinished",
+        format!(
+            "The Re-key from generation {} to {} was neither finished nor undone. \
+             Keep both sets of shares.",
+            state.sss.generation, pending.generation
+        ),
+    ))
 }
 
 /// Check the root certificate and everything it signed.

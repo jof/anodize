@@ -18,8 +18,20 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - `docs/compatibility.md` lists the formats that must not change, and the tests
   that hold them.
 
+### Changed
+
+- Re-key writes the new share details to disc before it changes any PIN. If it
+  is interrupted, the operation menu says so, and Re-key then finishes or undoes
+  it. Before, a disc failure at the end left a CA that no shares could open.
+- Re-key checks that every HSM of the fleet is connected before it hands out new
+  shares, and needs room for 5 sessions on the disc.
+- An HSM that was lost can be removed from the fleet while finishing or undoing
+  a Re-key.
+- `anodize-recover` accepts both sets of shares while a Re-key is unfinished.
+
 ### Fixed
 
+- One HSM that refused the PIN kept the others in the fleet from being used.
 - InitRoot could pick an HSM that was already in use instead of a fresh one.
 - Re-key always failed on a CA with an HSM in its fleet.
 - A revoked serial with an odd number of digits was silently left out of CRLs,

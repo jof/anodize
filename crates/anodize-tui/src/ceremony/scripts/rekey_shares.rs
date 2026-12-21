@@ -7,26 +7,36 @@
 //! 2. commit the intent WAL to disc,
 //! 3. collect old quorum to reconstruct the current PIN,
 //! 4. re-confirm the clock,
-//! 5. log in to the HSM with the old PIN,
+//! 5. check that every fleet HSM is connected and accepts the current PIN,
 //! 6. set up new custodians (names + threshold),
 //! 7. generate a new random PIN, split into shares,
 //! 8. reveal each new share one-at-a-time,
 //! 9. verify all new shares (round-trip reconstruction check),
-//! 10. change the PIN on the primary HSM,
-//! 11. propagate the PIN change to backup fleet HSMs,
-//! 12. verify the old PIN is rejected on all fleet devices,
-//! 13. commit the record session (updated STATE.JSON),
-//! 14. export the audit log to the shuttle.
+//! 10. commit the new share details to disc, next to the current ones,
+//! 11. change the PIN on every fleet HSM, and check the result,
+//! 12. commit the record session, which makes the new shares the current ones,
+//! 13. export the audit log to the shuttle.
+//!
+//! Up to step 10 the old shares are the valid ones. From step 10 to step 12 the
+//! disc accepts both sets, so whatever PIN an HSM has, there are shares for it.
+//! A ceremony that stops there is picked up by
+//! [`resume_rekey`](super::resume_rekey::resume_rekey).
+
+use std::collections::BTreeMap;
 
 use anodize_config::state::{Custodian, SssMetadata};
 use secrecy::SecretString;
 
 use crate::ceremony::io::*;
 
+/// Free sessions a Re-key asks for: intent, new shares and record, plus the two
+/// it takes to finish or undo it if it stops half-way.
+const SESSIONS_NEEDED: u16 = 5;
+
 /// Run the RekeyShares ceremony.
 ///
 /// `op`   — human interaction (confirm / collect shares / reveal shares / …)
-/// `vault` — HSM backend (login / change_pin_fleet / verify_pin_rejected)
+/// `vault` — HSM backend (check_pin / change_pin)
 /// `arc`  — optical disc + shuttle
 pub fn rekey_shares(
     env: &Env<RekeyPlan>,
@@ -35,6 +45,7 @@ pub fn rekey_shares(
     arc: &mut dyn Archive,
 ) -> Result<Outcome, Abort> {
     let sss = &env.sss;
+    arc.require_room(SESSIONS_NEEDED)?;
 
     // 1. Confirm
     op.confirm(
@@ -47,8 +58,11 @@ pub fn rekey_shares(
             "This will:".into(),
             "  • collect the current quorum to unlock the HSM".into(),
             "  • generate a NEW random PIN and split it among new custodians".into(),
-            "  • change the PIN on all fleet HSMs".into(),
-            "  • burn a new session to the audit disc".into(),
+            "  • burn the new share details to the audit disc".into(),
+            "  • change the PIN on all fleet HSMs, which must all be connected".into(),
+            "  • burn the finished Re-key to the audit disc".into(),
+            String::new(),
+            "Keep the old shares until this ceremony says it is complete.".into(),
         ],
     )?;
 
@@ -58,18 +72,27 @@ pub fn rekey_shares(
         data: serde_json::json!({
             "operation": "rekey-shares",
             "old_generation": sss.generation,
+            "new_generation": env.plan.generation,
         }),
     })?;
 
     // 3. Collect old quorum → reconstruct old PIN
-    let old_pin: SecretString = op.collect_quorum(sss)?;
-    let old_pin_hex = old_pin.clone();
+    let old_pin = op.collect_quorum(sss)?;
 
     // 4. Re-confirm clock
     let _when = op.reconfirm_clock()?;
 
-    // 5. Log in with old PIN
-    let mut sess = vault.login(old_pin)?;
+    // 5. Better to find a missing HSM now than after the shares are handed out.
+    for (id, check) in vault.check_pin(&old_pin)? {
+        let why = match check {
+            PinCheck::Accepted => continue,
+            PinCheck::Rejected => "does not accept the current PIN".into(),
+            PinCheck::Unavailable(e) => format!("cannot be used: {e}"),
+        };
+        return Err(Abort::new(format!(
+            "HSM {id} {why}. A Re-key needs every HSM of the fleet. Nothing was changed."
+        )));
+    }
 
     // 6. Set up new custodians
     let cr = op.setup_custodians("New Custodian Setup (Re-key)")?;
@@ -84,142 +107,388 @@ pub fn rekey_shares(
     let shares = anodize_sss::split(&new_pin_bytes, threshold, total)
         .map_err(|e| Abort::new(format!("SSS split failed: {e}")))?;
 
-    let share_commitments: Vec<String> = shares
-        .iter()
-        .zip(custodian_names.iter())
-        .map(|(share, name)| hex::encode(share.commitment(name)))
-        .collect();
-
-    let new_pin_verify_hash = hex::encode(anodize_sss::pin_verify_hash(&new_pin_bytes));
-
-    let custodians: Vec<Custodian> = custodian_names
-        .iter()
-        .enumerate()
-        .map(|(i, name)| Custodian {
-            name: name.clone(),
-            index: (i + 1) as u8,
-        })
-        .collect();
-
-    let new_generation = sss.generation + 1;
     let new_sss = SssMetadata {
-        generation: new_generation,
+        generation: env.plan.generation,
         threshold,
         total,
-        custodians,
-        share_commitments,
-        pin_verify_hash: new_pin_verify_hash,
+        custodians: custodian_names
+            .iter()
+            .zip(1u8..)
+            .map(|(name, index)| Custodian {
+                name: name.clone(),
+                index,
+            })
+            .collect(),
+        share_commitments: shares
+            .iter()
+            .zip(custodian_names.iter())
+            .map(|(share, name)| hex::encode(share.commitment(name)))
+            .collect(),
+        pin_verify_hash: hex::encode(anodize_sss::pin_verify_hash(&new_pin_bytes)),
     };
-
-    let new_pin_hex = SecretString::from(hex::encode(&new_pin_bytes));
+    let new_pin = SecretString::from(hex::encode(&new_pin_bytes));
 
     // 8. Reveal shares
-    op.reveal_shares(&shares, &custodian_names, new_generation)?;
+    op.reveal_shares(&shares, &custodian_names, new_sss.generation)?;
 
     // 9. Verify shares — round-trip reconstruction check
     op.verify_shares(&new_sss)?;
 
-    op.note("Verified. Changing PIN on primary HSM…");
+    // 10. The disc learns the new shares before any HSM learns the new PIN.
+    op.note("Verified. Writing the new share details to disc…");
+    let prepared = arc.commit_prepared(&intent, &new_sss).map_err(|e| {
+        Abort::new(format!(
+            "{e}. No PIN was changed: the old shares stay valid."
+        ))
+    })?;
 
-    // 10. Change PIN on primary HSM
-    sess.change_pin(&old_pin_hex, &new_pin_hex)?;
-    tracing::info!("RekeyShares: primary HSM PIN changed");
-
-    // Capture session data, then drop to release vault borrow for fleet ops.
-    let primary_device_id = sess
-        .device_info()
-        .map(|d| d.device_id.clone())
-        .unwrap_or_default();
-    let hsm_log_seq = sess.record_audit_seq();
-    drop(sess);
-
-    // 11. Propagate to backup fleet HSMs.
-    // If a backup fails, change_pin_fleet rolls back the backups; we then
-    // re-login with the new PIN to roll back the primary.
-    match vault.change_pin_fleet(&old_pin_hex, &new_pin_hex, &primary_device_id) {
-        Ok(changed) => {
-            if !changed.is_empty() {
-                op.note(&format!(
-                    "PIN changed on {} backup device(s).",
-                    changed.len()
-                ));
-            }
+    // 11. Change the PIN everywhere. If that fails, put the old one back.
+    op.note("Changing the PIN on every HSM…");
+    if let Err(e) = move_pins(vault, &prepared, Some(&old_pin), &new_pin, &[]) {
+        op.note("The PIN change failed. Restoring the old PIN…");
+        move_pins(vault, &prepared, Some(&new_pin), &old_pin, &[])
+            .map_err(|back| unfinished(format!("{e}. Restoring the old PIN failed too: {back}")))?;
+        let hsm_log_seq = audit_seq(vault, &old_pin);
+        let record = arc
+            .commit_record(intent, abandoned(sss, &new_sss, hsm_log_seq, None, &[]))
+            .map_err(|burn| unfinished(format!("{e}. The old PIN is back, but {burn}")))?;
+        if let Err(copy) = arc.export_shuttle(&record, &[]) {
+            tracing::warn!("audit log not copied to the shuttle: {copy}");
         }
-        Err(e) => {
-            // Re-login with the new PIN to roll back the primary to old.
-            let rolled_back = vault
-                .login(new_pin_hex.clone())
-                .and_then(|mut sess| sess.change_pin(&new_pin_hex, &old_pin_hex));
-            return Err(match rolled_back {
-                Ok(()) => Abort::new(format!(
-                    "Fleet PIN change failed; the primary HSM is back on the old PIN: {e}"
-                )),
-                Err(re) => Abort::new(format!(
-                    "Fleet PIN change failed: {e}. The primary HSM could NOT be rolled back \
-                     and still has the NEW PIN. Keep both the old and the new shares: {re}"
-                )),
-            });
-        }
+        return Err(Abort::new(format!(
+            "{e}. The Re-key was undone: the old shares stay valid. Destroy the new ones."
+        )));
     }
 
-    // 12. Verify old PIN is rejected on all fleet devices
-    vault.verify_pin_rejected(&old_pin_hex)?;
-    op.note("Old PIN rejected on all fleet devices. Writing session to disc…");
+    // 12. Commit record session
+    op.note("Every HSM has the new PIN. Writing session to disc…");
+    let hsm_log_seq = audit_seq(vault, &new_pin);
+    let record = arc
+        .commit_record(intent, activated(&new_sss, hsm_log_seq, None, &[]))
+        .map_err(unfinished)?;
 
-    // 13. Commit record session
-    let record = arc.commit_record(
-        intent,
-        RecordSession::single(
-            "sss.rekey",
-            serde_json::json!({
-                "generation": new_generation,
-                "threshold": threshold,
-                "total": total,
-                "custodians": new_sss.custodians.iter().map(|c| &c.name).collect::<Vec<_>>(),
-            }),
-            Vec::new(),
-            Some(StateDelta {
-                crl_number: None,
-                revocation_list: Vec::new(),
-                hsm_log_seq,
-                fresh_state: None,
-                sss: Some(new_sss),
-                fleet: None,
-            }),
-        ),
-    )?;
-
-    // 14. Export audit log to shuttle
+    // 13. Export audit log to shuttle
     op.note("Exporting audit log to shuttle\u{2026}");
     arc.export_shuttle(&record, &[])?;
 
     Ok(Outcome {
         headline: format!(
             "Shares re-keyed: generation {} → {}",
-            sss.generation, new_generation
+            sss.generation, new_sss.generation
         ),
         detail: vec![
             format!("Scheme: {threshold}-of-{total}"),
             format!("Custodians: {}", custodian_names.join(", ")),
+            "The old shares no longer work. Destroy them.".into(),
         ],
     })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::ceremony::scripts::init_root::tests::{FakeArchive, FakeOperator, FakeSession};
+// ── Shared with resume_rekey ─────────────────────────────────────────────────
 
-    /// Vault that supports login (returns FakeSession) and records calls.
-    struct LoginVault;
+/// Give every HSM the PIN `to`, whichever one it has now, then ask each of them
+/// whether it worked. Tries all of them even if one fails.
+///
+/// `from` is only needed if some HSM does not have `to` yet. `left_out` are
+/// devices that no longer count.
+pub(super) fn move_pins(
+    vault: &dyn Vault,
+    prepared: &RekeyPrepared,
+    from: Option<&Pin>,
+    to: &Pin,
+    left_out: &[String],
+) -> Result<(), Abort> {
+    let ask = |pin: &Pin| -> Result<Vec<(String, PinCheck)>, Abort> {
+        let mut checks = vault.check_pin(pin)?;
+        checks.retain(|(id, _)| !left_out.contains(id));
+        Ok(checks)
+    };
 
-    impl Vault for LoginVault {
-        fn login<'a>(&'a mut self, _pin: Pin) -> Result<Box<dyn Session + 'a>, Abort> {
-            Ok(Box::new(FakeSession))
+    let mut errors = BTreeMap::new();
+    if let Some(from) = from {
+        for (id, check) in ask(to)? {
+            if check == PinCheck::Rejected {
+                if let Err(e) = vault.change_pin(prepared, &id, from, to) {
+                    errors.insert(id, e.to_string());
+                }
+            }
         }
     }
 
-    fn sample_sss() -> SssMetadata {
+    // A failed reply does not mean that the change failed, or the other way
+    // around. Only what the HSM accepts now counts.
+    let mut wrong = Vec::new();
+    for (id, check) in ask(to)? {
+        match check {
+            PinCheck::Accepted => {}
+            PinCheck::Rejected => wrong.push(format!(
+                "HSM {id} did not take the PIN ({})",
+                errors
+                    .remove(&id)
+                    .unwrap_or_else(|| "no reason given".into())
+            )),
+            PinCheck::Unavailable(e) => wrong.push(format!("HSM {id} cannot be checked ({e})")),
+        }
+    }
+    if let (true, Some(from)) = (wrong.is_empty(), from) {
+        for (id, check) in ask(from)? {
+            match check {
+                PinCheck::Rejected => {}
+                PinCheck::Accepted => wrong.push(format!("HSM {id} still accepts the other PIN")),
+                PinCheck::Unavailable(e) => wrong.push(format!("HSM {id} cannot be checked ({e})")),
+            }
+        }
+    }
+    if wrong.is_empty() {
+        Ok(())
+    } else {
+        Err(Abort::new(wrong.join("; ")))
+    }
+}
+
+/// The abort for any failure while the disc has two sets of shares.
+pub(super) fn unfinished(reason: impl std::fmt::Display) -> Abort {
+    Abort::new(format!(
+        "{reason}. The Re-key may be unfinished: KEEP BOTH the old and the new shares. \
+         The operation menu says whether it has to be finished or undone."
+    ))
+}
+
+/// Where the HSM's own log stands. Failing to read it is no reason to stop.
+pub(super) fn audit_seq(vault: &mut dyn Vault, pin: &Pin) -> Option<u64> {
+    match vault.login(pin.clone()) {
+        Ok(mut session) => session.record_audit_seq(),
+        Err(e) => {
+            tracing::warn!("could not read the HSM audit log: {e}");
+            None
+        }
+    }
+}
+
+/// How a set of shares is described in the audit log.
+pub(crate) fn shares_event(sss: &SssMetadata) -> serde_json::Value {
+    serde_json::json!({
+        "generation": sss.generation,
+        "threshold": sss.threshold,
+        "total": sss.total,
+        "custodians": sss.custodians.iter().map(|c| &c.name).collect::<Vec<_>>(),
+    })
+}
+
+/// The record that makes `new` the current shares.
+pub(super) fn activated(
+    new: &SssMetadata,
+    hsm_log_seq: Option<u64>,
+    fleet: Option<anodize_config::state::HsmFleet>,
+    left_out: &[String],
+) -> RecordSession {
+    let mut event = shares_event(new);
+    if !left_out.is_empty() {
+        event["removed_devices"] = serde_json::json!(left_out);
+    }
+    RecordSession::single(
+        "sss.rekey",
+        event,
+        Vec::new(),
+        Some(StateDelta {
+            hsm_log_seq,
+            sss: Some(SssChange::Activate(new.clone())),
+            fleet,
+            ..Default::default()
+        }),
+    )
+}
+
+/// The record that drops `new` again, so that `old` stays current.
+pub(super) fn abandoned(
+    old: &SssMetadata,
+    new: &SssMetadata,
+    hsm_log_seq: Option<u64>,
+    fleet: Option<anodize_config::state::HsmFleet>,
+    left_out: &[String],
+) -> RecordSession {
+    let mut event = serde_json::json!({
+        "generation": new.generation,
+        "kept_generation": old.generation,
+    });
+    if !left_out.is_empty() {
+        event["removed_devices"] = serde_json::json!(left_out);
+    }
+    RecordSession::single(
+        "sss.rekey.abandoned",
+        event,
+        Vec::new(),
+        Some(StateDelta {
+            hsm_log_seq,
+            sss: Some(SssChange::Abandon),
+            fleet,
+            ..Default::default()
+        }),
+    )
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::ceremony::scripts::init_root::tests::{FakeArchive, FakeOperator, FakeSession};
+
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    type Log = Rc<RefCell<Vec<String>>>;
+
+    /// HSMs that remember their PIN. Everything done to them goes in the log.
+    #[derive(Default)]
+    pub(crate) struct Fleet {
+        pub pins: RefCell<BTreeMap<String, String>>,
+        /// PIN changes on this HSM fail.
+        pub stubborn: Option<&'static str>,
+        /// The next this many PIN changes work; then every HSM is gone.
+        pub changes_left: std::cell::Cell<Option<u32>>,
+        pub log: Log,
+    }
+
+    impl Fleet {
+        pub fn new(pins: &[(&str, &str)]) -> Self {
+            Self {
+                pins: RefCell::new(
+                    pins.iter()
+                        .map(|(id, pin)| (id.to_string(), pin.to_string()))
+                        .collect(),
+                ),
+                ..Default::default()
+            }
+        }
+    }
+
+    impl Vault for Fleet {
+        fn login<'a>(&'a mut self, _: Pin) -> Result<Box<dyn Session + 'a>, Abort> {
+            Ok(Box::new(FakeSession))
+        }
+
+        fn check_pin(&self, pin: &Pin) -> Result<Vec<(String, PinCheck)>, Abort> {
+            use secrecy::ExposeSecret;
+            Ok(self
+                .pins
+                .borrow()
+                .iter()
+                .map(|(id, has)| {
+                    let check = if self.changes_left.get() == Some(0) || has == "unplugged" {
+                        PinCheck::Unavailable("unplugged".into())
+                    } else if has == pin.expose_secret() {
+                        PinCheck::Accepted
+                    } else {
+                        PinCheck::Rejected
+                    };
+                    (id.clone(), check)
+                })
+                .collect())
+        }
+
+        fn change_pin(
+            &self,
+            _: &RekeyPrepared,
+            id: &str,
+            from: &Pin,
+            to: &Pin,
+        ) -> Result<(), Abort> {
+            use secrecy::ExposeSecret;
+            if let Some(n) = self.changes_left.get() {
+                self.changes_left.set(Some(
+                    n.checked_sub(1).ok_or_else(|| Abort::new("unplugged"))?,
+                ));
+            }
+            if self.stubborn == Some(id) {
+                return Err(Abort::new("refused"));
+            }
+            assert_eq!(self.pins.borrow()[id], from.expose_secret());
+            self.log.borrow_mut().push(format!("change_pin {id}"));
+            let to = to.expose_secret().to_string();
+            self.pins.borrow_mut().insert(id.into(), to);
+            Ok(())
+        }
+    }
+
+    /// Archive that logs into the same list as the fleet.
+    #[derive(Default)]
+    pub(crate) struct Disc {
+        pub log: Log,
+        pub fail: Option<&'static str>,
+        pub room: Option<u16>,
+        pub has_pending: bool,
+        pub record: Option<RecordSession>,
+    }
+
+    impl Disc {
+        fn burn(&self, what: &str) -> Result<(), Abort> {
+            self.log.borrow_mut().push(what.into());
+            match self.fail {
+                Some(f) if f == what => Err(Abort::new("Disc burn failed")),
+                _ => Ok(()),
+            }
+        }
+    }
+
+    impl Archive for Disc {
+        fn commit_intent(&mut self, e: IntentEvent) -> Result<IntentCommitted, Abort> {
+            assert_eq!(e.name, "sss.rekey.intent");
+            self.burn("intent")?;
+            Ok(IntentCommitted::new("intent"))
+        }
+        fn require_room(&self, sessions: u16) -> Result<(), Abort> {
+            match self.room {
+                Some(r) if r < sessions => Err(Abort::new("no room")),
+                _ => Ok(()),
+            }
+        }
+        fn commit_prepared(
+            &mut self,
+            _: &IntentCommitted,
+            _: &SssMetadata,
+        ) -> Result<RekeyPrepared, Abort> {
+            self.burn("prepared")?;
+            Ok(RekeyPrepared::new())
+        }
+        fn already_prepared(&self, _: &IntentCommitted) -> Result<RekeyPrepared, Abort> {
+            assert!(self.has_pending);
+            Ok(RekeyPrepared::new())
+        }
+        fn commit_record(
+            &mut self,
+            _: IntentCommitted,
+            record: RecordSession,
+        ) -> Result<RecordCommitted, Abort> {
+            let event = record.audit_events[0].0.clone();
+            self.burn(&event)?;
+            self.record = Some(record);
+            Ok(RecordCommitted::new("record"))
+        }
+        fn export_shuttle(
+            &mut self,
+            _: &RecordCommitted,
+            _: &[(&str, &[u8])],
+        ) -> Result<(), Abort> {
+            self.log.borrow_mut().push("export".into());
+            Ok(())
+        }
+    }
+
+    /// The PIN that `FakeOperator` reconstructs from any shares.
+    pub(crate) const OLD: &str = "00ff";
+
+    /// Run a Re-key against `fleet` and `disc`, with one log for both.
+    fn run(mut fleet: Fleet, mut disc: Disc) -> (Result<Outcome, Abort>, Fleet, Disc) {
+        disc.log = fleet.log.clone();
+        let result = rekey_shares(
+            &sample_env(),
+            &mut FakeOperator::new(),
+            &mut fleet,
+            &mut disc,
+        );
+        (result, fleet, disc)
+    }
+
+    pub(crate) fn sample_sss() -> SssMetadata {
         SssMetadata {
             generation: 1,
             threshold: 2,
@@ -246,7 +515,7 @@ mod tests {
     fn sample_env() -> Env<RekeyPlan> {
         Env {
             sss: sample_sss(),
-            plan: RekeyPlan,
+            plan: RekeyPlan { generation: 2 },
         }
     }
 
@@ -254,7 +523,7 @@ mod tests {
     fn happy_path_transcript() {
         let env = sample_env();
         let mut op = FakeOperator::new();
-        let mut vault = LoginVault;
+        let mut vault = Fleet::new(&[("A", OLD)]);
         let mut arc = FakeArchive::new();
 
         let result = rekey_shares(&env, &mut op, &mut vault, &mut arc);
@@ -289,7 +558,7 @@ mod tests {
         let env = sample_env();
         let mut op = FakeOperator::new();
         op.abort_at = Some("confirm");
-        let mut vault = LoginVault;
+        let mut vault = Fleet::new(&[("A", OLD)]);
         let mut arc = FakeArchive::new();
 
         let result = rekey_shares(&env, &mut op, &mut vault, &mut arc);
@@ -303,7 +572,7 @@ mod tests {
         let env = sample_env();
         let mut op = FakeOperator::new();
         op.abort_at = Some("collect_quorum");
-        let mut vault = LoginVault;
+        let mut vault = Fleet::new(&[("A", OLD)]);
         let mut arc = FakeArchive::new();
 
         let result = rekey_shares(&env, &mut op, &mut vault, &mut arc);
@@ -318,7 +587,7 @@ mod tests {
         let env = sample_env();
         let mut op = FakeOperator::new();
         op.abort_at = Some("setup_custodians");
-        let mut vault = LoginVault;
+        let mut vault = Fleet::new(&[("A", OLD)]);
         let mut arc = FakeArchive::new();
 
         let result = rekey_shares(&env, &mut op, &mut vault, &mut arc);
@@ -333,7 +602,7 @@ mod tests {
         let env = sample_env();
         let mut op = FakeOperator::new();
         op.abort_at = Some("verify_shares");
-        let mut vault = LoginVault;
+        let mut vault = Fleet::new(&[("A", OLD)]);
         let mut arc = FakeArchive::new();
 
         let result = rekey_shares(&env, &mut op, &mut vault, &mut arc);
@@ -342,39 +611,99 @@ mod tests {
         assert_eq!(arc.records, 0, "no record when shares not verified");
     }
 
-    /// A fleet whose backup refuses the new PIN. The primary accepts logins
-    /// until `logins` runs out.
-    struct BrokenFleet {
-        logins: u32,
+    /// The order that keeps a CA from being locked out: the disc knows the new
+    /// shares before the first HSM has the new PIN.
+    #[test]
+    fn the_disc_learns_the_new_shares_before_any_hsm_does() {
+        let (result, fleet, disc) = run(Fleet::new(&[("A", OLD), ("B", OLD)]), Disc::default());
+        result.unwrap();
+        assert_eq!(
+            *disc.log.borrow(),
+            [
+                "intent",
+                "prepared",
+                "change_pin A",
+                "change_pin B",
+                "sss.rekey",
+                "export"
+            ]
+        );
+        assert!(fleet.pins.borrow().values().all(|p| p != OLD));
     }
 
-    impl Vault for BrokenFleet {
-        fn login<'a>(&'a mut self, _pin: Pin) -> Result<Box<dyn Session + 'a>, Abort> {
-            self.logins = self
-                .logins
-                .checked_sub(1)
-                .ok_or_else(|| Abort::new("primary unplugged"))?;
-            Ok(Box::new(FakeSession))
-        }
+    #[test]
+    fn no_pin_changes_if_the_new_shares_cannot_be_burned() {
+        let disc = Disc {
+            fail: Some("prepared"),
+            ..Default::default()
+        };
+        let (result, fleet, disc) = run(Fleet::new(&[("A", OLD)]), disc);
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("the old shares stay valid"), "{err}");
+        assert_eq!(fleet.pins.borrow()["A"], OLD);
+        assert_eq!(*disc.log.borrow(), ["intent", "prepared"]);
+    }
 
-        fn change_pin_fleet(&self, _: &Pin, _: &Pin, _: &str) -> Result<Vec<String>, Abort> {
-            Err(Abort::new("backup unplugged"))
+    #[test]
+    fn a_failed_record_says_to_keep_both_sets() {
+        let disc = Disc {
+            fail: Some("sss.rekey"),
+            ..Default::default()
+        };
+        let (result, fleet, _) = run(Fleet::new(&[("A", OLD)]), disc);
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("KEEP BOTH"), "{err}");
+        assert_ne!(fleet.pins.borrow()["A"], OLD);
+    }
+
+    /// One HSM refuses the new PIN: the others get the old one back, and the
+    /// disc drops the new shares.
+    #[test]
+    fn a_failed_pin_change_is_undone_at_once() {
+        for stubborn in ["A", "B"] {
+            let mut fleet = Fleet::new(&[("A", OLD), ("B", OLD)]);
+            fleet.stubborn = Some(stubborn);
+            let (result, fleet, disc) = run(fleet, Disc::default());
+            let err = result.unwrap_err().to_string();
+            assert!(err.contains("refused"), "{err}");
+            assert!(err.contains("the old shares stay valid"), "{err}");
+            assert!(fleet.pins.borrow().values().all(|p| p == OLD));
+            assert_eq!(
+                disc.record.unwrap().audit_events[0].0,
+                "sss.rekey.abandoned"
+            );
+        }
+    }
+
+    /// If the rollback cannot be confirmed, the disc must keep both sets.
+    #[test]
+    fn an_unconfirmed_rollback_leaves_the_rekey_open() {
+        let fleet = Fleet::new(&[("A", OLD), ("B", OLD)]);
+        fleet.changes_left.set(Some(1));
+        let (result, _, disc) = run(fleet, Disc::default());
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("KEEP BOTH"), "{err}");
+        assert!(disc.record.is_none());
+    }
+
+    #[test]
+    fn every_hsm_must_be_there_before_shares_are_handed_out() {
+        for (pin, why) in [("unplugged", "cannot be used"), ("other", "current PIN")] {
+            let (result, _, disc) = run(Fleet::new(&[("A", OLD), ("B", pin)]), Disc::default());
+            let err = result.unwrap_err().to_string();
+            assert!(err.contains("HSM B") && err.contains(why), "{err}");
+            assert_eq!(*disc.log.borrow(), ["intent"]);
         }
     }
 
     #[test]
-    fn failed_fleet_change_reports_whether_the_primary_was_rolled_back() {
-        for (logins, expected) in [(2, "back on the old PIN"), (1, "still has the NEW PIN")] {
-            let mut arc = FakeArchive::new();
-            let err = rekey_shares(
-                &sample_env(),
-                &mut FakeOperator::new(),
-                &mut BrokenFleet { logins },
-                &mut arc,
-            )
-            .unwrap_err();
-            assert!(err.to_string().contains(expected), "{err}");
-            assert_eq!(arc.records, 0);
-        }
+    fn a_nearly_full_disc_is_refused_up_front() {
+        let disc = Disc {
+            room: Some(SESSIONS_NEEDED - 1),
+            ..Default::default()
+        };
+        let (result, _, disc) = run(Fleet::new(&[("A", OLD)]), disc);
+        assert!(result.is_err());
+        assert!(disc.log.borrow().is_empty());
     }
 }

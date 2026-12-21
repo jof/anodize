@@ -162,6 +162,8 @@ impl Disc {
 pub struct Faults {
     /// Accept this many more WRITE(10) commands, then fail every one.
     pub fail_writes_after: Option<u32>,
+    /// Fail every write to this track and any after it, counting from 0.
+    pub fail_from_track: Option<usize>,
     /// Number of upcoming READ DISC INFORMATION replies after a session close
     /// that still report the old session count.
     pub stale_disc_info: u32,
@@ -340,6 +342,12 @@ impl State {
                 }
                 if be32(&cdb[2..6]) != disc.nwa() {
                     return Err(BAD_WRITE_ADDRESS);
+                }
+                if faults
+                    .fail_from_track
+                    .is_some_and(|t| disc.tracks.len() >= t)
+                {
+                    return Err(WRITE_ERROR);
                 }
                 match &mut faults.fail_writes_after {
                     Some(0) => return Err(WRITE_ERROR),

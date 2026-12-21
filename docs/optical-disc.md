@@ -11,7 +11,9 @@ Each CA operation writes **two** sessions as a WAL pair:
 1. **`<timestamp>-intent`** — written *before* the HSM operation. Records declared intent in the audit log. If the HSM operation fails or the machine loses power, the incomplete intent is visible on disc for forensic review.
 2. **`<timestamp>-record`** — written *after* the HSM operation. Contains signed artifacts (cert, CRL) and completion audit entries.
 
-Suffixes are chosen so `-intent` sorts before `-record` lexicographically, matching chronological order.
+RekeyShares writes a third session in between, **`<timestamp>-prepared`**, with the details of the new shares. See [SSS & PIN Management](sss-pin-management.md#pin-rotation-rekeyshares).
+
+Suffixes are chosen so `-intent` sorts before `-prepared`, and that before `-record` lexicographically, matching chronological order.
 
 ### Copy-in accumulation
 

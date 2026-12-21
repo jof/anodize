@@ -23,6 +23,7 @@ pub mod migrate_disc;
 #[cfg(feature = "dev-burn")]
 pub mod refresh_disc;
 pub mod rekey_shares;
+pub mod resume_rekey;
 pub mod revoke_cert;
 pub mod sign_csr;
 pub mod validate_disc;

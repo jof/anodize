@@ -17,7 +17,9 @@ and written down here.
    every operation on them.
 2. What current code issues has the same structure as before.
 3. A disc written by a newer release may not be readable by an older one.
-   `STATE.JSON` rejects unknown fields, so older code stops instead of guessing.
+   If `STATE.JSON` has an unknown field, releases so far do not stop. They
+   quietly use the one from an earlier session, so a new field has to be safe
+   for them.
 
 **Held by** `crates/anodize-tui/src/e2e/compat.rs`, which picks up real CAs left
 behind by earlier releases (`crates/anodize-tui/tests/fixtures/`), then signs,
@@ -28,8 +30,8 @@ revokes, re-keys and migrates them.
 - Write-once media. Each session is one track holding a complete ISO 9660
   Level 2 image.
 - A session's image contains one directory per session so far. Names are
-  `YYYYMMDDTHHMMSS_nnnnnnnnnZ` in UTC, with the suffix `-landing`, `-intent`, `-record`
-  or `-migrate`.
+  `YYYYMMDDTHHMMSS_nnnnnnnnnZ` in UTC, with the suffix `-landing`, `-intent`,
+  `-prepared`, `-record` or `-migrate`.
 - The newest session holds the newest version of every file on the disc.
 - Addresses in the image are relative to the disc, not to the image.
 - `ANODIZE.ID` marks a disc as ours. Without it, an intact `AUDIT.LOG` together
@@ -44,6 +46,11 @@ revokes, re-keys and migrates them.
 | `REVOKED.TOML` | Revocation list |
 | `AUDIT.LOG` | Audit log up to this session |
 | `STATE.JSON` | CA state after this session |
+
+`STATE.JSON` has `pending_sss`, in the same form as `sss`, only while a Re-key
+is unfinished. Releases without it then see the state from before the Re-key, so
+the HSM may refuse the shares they ask for. Finish or undo the Re-key with a
+current release; after that they can read the disc again.
 
 **v0.1.0 differs:** no landing pad; one `ROOT.CRL` that is overwritten;
 `crl_number` left at 0 after the first CRL; addresses relative to the image;
@@ -68,8 +75,8 @@ One JSON object per line: `seq`, `timestamp`, `event`, `op_data`, `prev_hash`,
 
 Events: `cert.root.intent`, `cert.root.issue`, `cert.csr.intent`,
 `cert.intermediate.issue`, `cert.revoke.intent`, `cert.revoke`, `crl.intent`,
-`crl.issue`, `sss.rekey.intent`, `sss.rekey`, `hsm.backup.intent`,
-`hsm.backup.pair`, `hsm.backup.key`. Validation depends on these names.
+`crl.issue`, `sss.rekey.intent`, `sss.rekey.prepared`, `sss.rekey`,
+`sss.rekey.abandoned`, `hsm.backup.intent`, `hsm.backup.pair`, `hsm.backup.key`. Validation depends on these names.
 
 **Held by** the unit tests in `anodize-audit`, and by reading the fixtures' logs.
 

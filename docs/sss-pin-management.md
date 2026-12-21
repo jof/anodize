@@ -83,22 +83,38 @@ Validation rules (enforced by `SessionState::validate()`):
 
 `RekeyShares` performs a full PIN rotation — the HSM authentication credential is replaced, not merely re-split among new custodians. The protocol:
 
-1. **Reconstruct old PIN** from a quorum of existing shares (standard Quorum phase).
-2. **Login to HSM** with the reconstructed old PIN.
-3. **Generate new random 32-byte PIN** via the system CSPRNG.
-4. **SSS-split the new PIN** to the new set of custodians (new names, new threshold).
-5. **Distribute shares** to custodians (ShareReveal phase — one at a time, hidden by default, revealed on `[S]` press).
-6. **Verify all shares** — every new custodian re-enters their share word by word. The TUI reconstructs the PIN from the entered shares and verifies it matches the generated value (round-trip check). This ensures no transcription errors before the irreversible PIN change.
-7. **Change PIN on primary HSM** via `change_pin(old, new)` — only after the round-trip check succeeds.
-8. **Propagate PIN to backup HSMs** — for each fleet device that holds a copy of the signing key (and is not the primary), call `change_pin_on_device(old, new)`. The audit log records `backup_devices_updated`.
-9. **Update `pin_verify_hash`** and increment `generation` in `STATE.JSON`.
-10. **Write rekey record session** to disc with `pin_rotated: true`.
+1. **Check the disc** has room for the Re-key and for finishing or undoing it later (5 sessions).
+2. **Commit the intent** to disc.
+3. **Reconstruct the old PIN** from a quorum of existing shares.
+4. **Check every fleet HSM** is connected and accepts the old PIN. Otherwise stop: nothing was changed.
+5. **Generate a new random 32-byte PIN** via the system CSPRNG, and split it among the new custodians (new names, new threshold).
+6. **Distribute shares** (ShareReveal phase — one at a time, hidden by default, revealed on `[S]` press).
+7. **Verify all shares** — every new custodian re-enters their share word by word. The TUI reconstructs the PIN from them and compares it with the generated value.
+8. **Commit the new share details** to disc, as `pending_sss` in `STATE.JSON`, next to the old ones in `sss`.
+9. **Change the PIN on every fleet HSM**, then ask each one whether it accepts the new PIN and refuses the old one.
+10. **Commit the record**, which moves the new share details to `sss` and drops `pending_sss`.
+
+Until step 8 the old shares are valid. From step 10 on the new ones are. In between the disc knows both sets, so whichever PIN an HSM has, there are shares on record for it. **Custodians keep their old shares until the ceremony says it is complete.**
+
+Each set of shares has a generation number, shown when shares are entered. A number is never used twice, even if its Re-key was undone.
 
 ### Failure recovery
 
-- If `change_pin` fails on the **primary**, the old PIN remains valid. The operation aborts cleanly — no state is written to disc.
-- If a **backup device** fails mid-propagation, the system performs automatic rollback: all already-changed backups are reverted via `change_pin_on_device(new, old)`, then the primary is rolled back via `change_pin(new, old)`. Every HSM is left in a consistent state (old PIN) on any failure.
-- Rollback errors are logged at CRITICAL level. If rollback itself fails, the operator is informed and the audit log records the partial state.
+- **Before step 9**: no PIN was changed, and the old shares stay valid. If the new share details did reach the disc, the Re-key counts as unfinished.
+- **An HSM fails in step 9**: the old PIN is put back on the others. If every HSM confirms it, the disc records `sss.rekey.abandoned` and the old shares stay valid. Otherwise the Re-key is unfinished.
+- **Power loss, or a disc failure in step 10**: the Re-key is unfinished.
+
+While a Re-key is unfinished the operation menu says so, and operations that need an HSM are refused. The disc can still be validated and migrated. **Keep both sets of shares**, connect every HSM, and select Re-key again. It offers two ways out:
+
+| | Finish | Undo |
+|---|---|---|
+| Valid afterwards | new shares | old shares |
+| Needs a quorum of | the new shares | the old shares |
+| and also, if some HSM has the other PIN | the old shares | the new shares |
+
+If an HSM is lost or broken, it can be removed from the fleet at this point, as long as another one works. The audit log names it in `removed_devices`. It may still hold the CA key, so lock it away or destroy it. Key Backup can enroll it again.
+
+If this ceremony is interrupted too, run it again.
 
 This eliminates the risk that former custodians could reconstruct the original PIN after losing custodianship.
 
