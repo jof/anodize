@@ -7,18 +7,20 @@ use crossterm::event::KeyCode;
 
 use super::ceremonies::{revoke_manually, with_root};
 use super::rig::Rig;
-use crate::media::{session_dir_name, write_session, BurnProgress};
+use crate::media::{scan_disc, session_dir_name, write_session, BurnProgress, Target};
 
 /// Burn one more session, as another release would, with `file` changed.
 fn burn_changed(rig: &Rig, file: &str, change: impl Fn(String) -> String) {
-    let prior = rig.sessions();
+    let dev = rig.host.dev.join("sr0");
+    let scan = scan_disc(&dev).unwrap();
+    let prior = scan.sessions;
     let mut new = prior.last().unwrap().clone();
     new.timestamp = SystemTime::now();
     new.dir_name = session_dir_name(new.timestamp) + "-record";
     let f = new.files.iter_mut().find(|f| f.name == file).unwrap();
     f.data = change(String::from_utf8(f.data.clone()).unwrap()).into_bytes();
     let (tx, rx) = mpsc::channel();
-    write_session(&rig.host.dev.join("sr0"), &prior, new, false, tx);
+    write_session(&dev, Target::Disc(scan.id), &prior, new, false, tx);
     let burned = rx.iter().any(|m| matches!(m, BurnProgress::Done(Ok(()))));
     assert!(burned);
 }

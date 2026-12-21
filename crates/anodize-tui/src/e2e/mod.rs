@@ -9,5 +9,6 @@ mod compat;
 mod lost_sessions;
 mod rekey;
 mod rig;
+mod swapped_disc;
 mod unusable_state;
 mod yubihsm;

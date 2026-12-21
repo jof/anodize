@@ -8,7 +8,7 @@ use crate::ceremony::io::*;
 /// Run the RefreshDisc ceremony.
 ///
 /// `op`  — human interaction (confirm)
-/// `arc` — optical disc (write seed session via migration path)
+/// `arc` — optical disc (write seed session)
 pub fn refresh_disc(
     op: &mut dyn Operator,
     arc: &mut dyn Archive,
@@ -23,7 +23,7 @@ pub fn refresh_disc(
     op.confirm("Disc Refresh (dev)", &body)?;
 
     let seed_text = format!("anodize disc refresh\ncreated: {dir_name}\n");
-    arc.write_migration(&[MigrationFile {
+    arc.write_seed(&[MigrationFile {
         name: "SEED.TXT".into(),
         data: seed_text.into_bytes(),
     }])?;

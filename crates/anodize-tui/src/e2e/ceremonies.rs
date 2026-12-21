@@ -472,7 +472,7 @@ fn validation_finds_tampering_on_a_real_disc() {
 
 /// Sign once more after copying the disc, and have Disc Sync ready to bring the
 /// copy, which is now in the drive, up to date. Returns the master.
-fn ready_to_sync() -> Option<(Rig, Disc)> {
+pub(super) fn ready_to_sync() -> Option<(Rig, Disc)> {
     let (mut rig, cards) = with_root()?;
     let backup = rig.drive.disc();
     put_csr(&rig);

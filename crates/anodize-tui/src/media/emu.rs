@@ -173,6 +173,8 @@ pub struct Faults {
     pub scratched: Vec<usize>,
     /// READ TRACK INFORMATION fails for this track, counting from 0.
     pub unlocatable: Option<usize>,
+    /// Refuse this many CLOSE TRACK SESSION commands.
+    pub refused_closes: u32,
     /// Report the last *closed* track as the last track, as cdemu does.
     pub last_track_excludes_open: bool,
 }
@@ -393,6 +395,10 @@ impl State {
                 if disc.finalized {
                     return Err(WRITE_PROTECTED);
                 }
+                if faults.refused_closes > 0 {
+                    faults.refused_closes -= 1;
+                    return Err(BAD_FIELD);
+                }
                 match cdb[2] & 0x07 {
                     1 if disc.open.is_some() => disc.track_closed = true,
                     func @ (2 | 3) if disc.track_closed => {
@@ -470,7 +476,8 @@ mod tests {
     use super::*;
     use crate::media::sgdev::SgDev;
     use crate::media::{
-        mmc, scan_disc, write_session, BadTrackKind, BurnProgress, IsoFile, SessionEntry,
+        mmc, scan_disc, write_session, BadTrackKind, BurnProgress, DiscId, IsoFile, SessionEntry,
+        Target,
     };
     use std::sync::mpsc;
     use std::time::SystemTime;
@@ -496,20 +503,40 @@ mod tests {
         }
     }
 
-    /// Burn and return the terminal message: `Ok`, a write error, or
-    /// `verify: …`.
+    /// Burn on the disc in the drive, whatever it is. Returns the terminal
+    /// message: `Ok`, a write error, or `verify: …`.
     fn burn(
         path: &Path,
         prior: &[SessionEntry],
         s: SessionEntry,
         last: bool,
     ) -> Result<(), String> {
+        let target = scan_disc(path).map_or(Target::Blank, |s| Target::Disc(s.id));
+        burn_on(target, path, prior, s, last).map(drop)
+    }
+
+    /// Burn on `target`, and return what it is recognised by afterwards. The
+    /// error may also be `refused: …`.
+    fn burn_on(
+        target: Target,
+        path: &Path,
+        prior: &[SessionEntry],
+        s: SessionEntry,
+        last: bool,
+    ) -> Result<DiscId, String> {
         let (tx, rx) = mpsc::channel();
-        write_session(path, prior, s, last, tx);
+        write_session(path, target, prior, s, last, tx);
+        let mut written = None;
         for m in rx {
             match m {
                 BurnProgress::Step(_) => {}
-                BurnProgress::Done(r) => return r.map_err(|e| format!("{e:#}")),
+                BurnProgress::Written(id) => written = Some(id),
+                BurnProgress::Refused(why) => return Err(format!("refused: {why}")),
+                BurnProgress::Done(r) => {
+                    return r
+                        .map(|()| written.expect("no id"))
+                        .map_err(|e| format!("{e:#}"))
+                }
                 BurnProgress::VerifyFailed { reason, .. } => {
                     return Err(format!("verify: {reason}"))
                 }
@@ -560,7 +587,7 @@ mod tests {
         burn(&path, &[], session(0, &[("A", b"a")]), true).unwrap();
         assert!(scan_disc(&path).err().unwrap().contains("finalized"));
         let err = burn(&path, &[], session(1, &[("B", b"b")]), false).unwrap_err();
-        assert!(err.contains("not appendable"), "{err}");
+        assert!(err.contains("not blank"), "{err}");
     }
 
     #[test]
@@ -732,6 +759,178 @@ mod tests {
             scratch(&d, &[0]);
             let bad = vec![(1, BadTrackKind::Newest), (2, BadTrackKind::CutOff)];
             assert_eq!(bad_tracks(&path), (bad, 0), "{name}: scratched");
+        }
+    }
+
+    /// Try to burn on `target`. Returns why it was refused; the disc is then as
+    /// it was.
+    fn refusal(d: &Drive, target: &Target, path: &Path) -> Option<String> {
+        let before = d.disc();
+        let new = session(50, &[("NEW", b"n")]);
+        let result = burn_on(target.clone(), path, &[], new, false);
+        let why = result.err()?.strip_prefix("refused: ").unwrap().to_string();
+        assert!(d.disc() == before, "the disc was changed");
+        Some(why)
+    }
+
+    fn scanned(path: &Path) -> Target {
+        Target::Disc(scan_disc(path).unwrap().id)
+    }
+
+    #[test]
+    fn a_disc_is_recognised_by_its_newest_image() {
+        for (name, profile) in [
+            ("id-bdr", PROFILE_BD_R),
+            ("id-dvdr", PROFILE_DVD_R),
+            ("id-cdr", PROFILE_CD_R),
+        ] {
+            let (path, d) = drive(name, profile);
+            burn_sessions(&path, 2);
+            let two = d.disc();
+            let target = scanned(&path);
+            let prior = scan_disc(&path).unwrap().sessions;
+            let mut id = burn_on(
+                target.clone(),
+                &path,
+                &prior,
+                session(2, &[("A", b"a")]),
+                false,
+            )
+            .unwrap();
+            let three = d.disc();
+
+            // The burn says what a scan would find, and one can follow another.
+            assert_eq!(scan_disc(&path).unwrap().id.newest, id.newest, "{name}");
+            for n in 3..5 {
+                let prior = scan_disc(&path).unwrap().sessions;
+                let new = session(n, &[("A", b"a")]);
+                id = burn_on(Target::Disc(id), &path, &prior, new, false).unwrap();
+            }
+
+            // As many sessions, but other content; one more; and one less.
+            let (other, o) = drive(&format!("{name}-other"), profile);
+            burn_sessions(&other, 1);
+            let prior = scan_disc(&other).unwrap().sessions;
+            burn(&other, &prior, session(1, &[("A", b"b")]), false).unwrap();
+            assert_eq!(o.disc().tracks.len(), two.tracks.len());
+            let mut one = two.clone();
+            one.tracks.pop();
+            for disc in [o.disc(), three, one, Disc::blank(profile)] {
+                d.eject();
+                d.insert(disc);
+                let why = refusal(&d, &target, &path).unwrap();
+                assert_eq!(why, "The disc in the drive is not the right one.", "{name}");
+            }
+            d.eject();
+            assert_eq!(
+                burn_on(target.clone(), &path, &[], session(9, &[]), false).unwrap_err(),
+                "refused: There is no disc in the drive."
+            );
+            d.insert(two);
+            assert_eq!(refusal(&d, &target, &path), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_disc_with_an_unreadable_newest_track_is_only_used_if_that_was_known() {
+        let (path, d) = drive("id-scratched", PROFILE_BD_R);
+        burn_sessions(&path, 3);
+        let whole = scanned(&path);
+        scratch(&d, &[2]);
+        let why = refusal(&d, &whole, &path).unwrap();
+        assert!(why.contains("newest session cannot be read"), "{why}");
+
+        let known = scanned(&path);
+        // The same disc, but now there is a newer session on it than was known.
+        scratch(&d, &[]);
+        let why = refusal(&d, &known, &path).unwrap();
+        assert!(why.contains("track 3 could not be read before"), "{why}");
+        scratch(&d, &[2]);
+        assert_eq!(refusal(&d, &known, &path), None);
+    }
+
+    #[test]
+    fn a_disc_is_recognised_after_a_burn_that_was_cut_off() {
+        let big = [7; 700_000];
+        for (name, profile) in [("id-cut-bdr", PROFILE_BD_R), ("id-cut-cdr", PROFILE_CD_R)] {
+            let (path, d) = drive(name, profile);
+            for earlier in 0..2 {
+                burn_sessions(&path, earlier);
+                let before = scanned(&path);
+                let prior = scan_disc(&path).unwrap().sessions;
+                d.set_faults(Faults {
+                    fail_writes_after: Some(1),
+                    ..Default::default()
+                });
+                burn(&path, &prior, session(7, &[("B", &big)]), false).unwrap_err();
+                d.set_faults(Faults::default());
+
+                // A burn since the scan, even a dead one, is not from here.
+                assert!(refusal(&d, &before, &path).is_some(), "{name}");
+                assert_eq!(refusal(&d, &scanned(&path), &path), None, "{name}");
+                d.eject();
+                d.insert(Disc::blank(profile));
+            }
+
+            // Such a track does not make a disc a used one, but a session does.
+            d.set_faults(Faults {
+                fail_writes_after: Some(1),
+                ..Default::default()
+            });
+            burn(&path, &[], session(0, &[("B", &big)]), false).unwrap_err();
+            d.set_faults(Faults::default());
+            assert_eq!(refusal(&d, &Target::Blank, &path), None, "{name}");
+            let why = refusal(&d, &Target::Blank, &path).unwrap();
+            assert_eq!(why, "The disc in the drive is not blank.");
+            scratch(&d, &[0, 1]);
+            assert!(refusal(&d, &Target::Blank, &path).is_some());
+        }
+    }
+
+    #[test]
+    fn a_disc_is_recognised_after_appending_to_a_cut_off_track() {
+        let (path, d) = drive("id-append", PROFILE_BD_R);
+        burn_sessions(&path, 1);
+        let prior = scan_disc(&path).unwrap().sessions;
+        d.set_faults(Faults {
+            fail_writes_after: Some(1),
+            ..Default::default()
+        });
+        let big = [7; 700_000];
+        burn(&path, &prior, session(1, &[("B", &big)]), false).unwrap_err();
+        d.set_faults(Faults {
+            refused_closes: 1,
+            ..Default::default()
+        });
+        let new = session(2, &[("C", b"c")]);
+        let id = burn_on(scanned(&path), &path, &prior, new, false).unwrap();
+        assert_eq!(d.disc().tracks.len(), 2, "appended");
+        assert_eq!(refusal(&d, &Target::Disc(id), &path), None);
+    }
+
+    #[test]
+    fn a_session_count_that_lags_behind_does_not_hide_the_right_disc() {
+        let (path, d) = drive("id-lag", PROFILE_BD_R);
+        burn_sessions(&path, 1);
+        let prior = scan_disc(&path).unwrap().sessions;
+        let id = burn_on(
+            scanned(&path),
+            &path,
+            &prior,
+            session(1, &[("A", b"a")]),
+            false,
+        )
+        .unwrap();
+        let sg = SgDev::open(&path).unwrap();
+        for target in [scanned(&path), Target::Disc(id)] {
+            // As if the drive had not caught up with the last close.
+            d.state().stale_sessions = Some(1);
+            d.set_faults(Faults {
+                stale_disc_info: 2,
+                ..Default::default()
+            });
+            assert_eq!(mmc::read_disc_info(&sg).unwrap().sessions, 1);
+            assert!(crate::media::open_target(&path, &target).is_ok());
         }
     }
 

@@ -745,6 +745,7 @@ mod tests {
             bad_tracks: Vec::new(),
             unusable_file: None,
             sessions_remaining: Some(10),
+            disc_id: Default::default(),
             disc_scan_rx: None,
             disc_error: None,
             session_state: Some(SessionState {

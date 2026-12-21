@@ -89,6 +89,37 @@ Minimum ISO image size is **300 sectors** (614 KiB). Images are zero-padded to t
 
 ---
 
+## Which disc is written to
+
+The disc is scanned in Setup, but it can be swapped at any time after that.
+`write_session` therefore takes a `Target` and checks it before the first
+command that changes a disc, on the same open device:
+
+| Target | Used by | Condition |
+|---|---|---|
+| `Disc(DiscId)` | Every session of a ceremony, Disc Sync | It is the disc that was scanned, with what was burned since |
+| `Blank` | Landing pad, migration | It has no session. Tracks of a cut-off burn do not count |
+
+A `DiscId` is the address, length and SHA-256 of the image in the newest
+readable track, and the number of tracks after it, none of which could be read.
+Each image repeats the names and times of all earlier sessions, so two discs only
+have the same one if one is a copy of the other. The number of sessions is not
+used: discs of two CAs can have the same number, and some drives report it late.
+
+After a burn, the `DiscId` is taken from what was written. The next burn reads
+that track back, about as many sectors as it is going to write itself. Later
+tracks are only read if the scan could not read them.
+
+If the check fails, or cannot be made because of a read error, nothing is
+written. A ceremony then asks for the right disc and tries again on **[1]**. It
+does not end by itself, because the HSM may already have signed. Disc Sync stops,
+and goes on after the backup disc has been scanned again.
+
+An exact copy, such as a backup disc after a complete Disc Sync, may pass for the
+original.
+
+---
+
 ## Tracks that cannot be read
 
 Every image repeats the directories of the sessions known when it was written.
@@ -142,7 +173,7 @@ The TUI's `ClockCheck` screen displays the current UTC time and requires the ope
 `MigrateDisc` copies all sessions from an existing disc to a fresh blank disc. The process:
 
 1. Read all prior session ISO images from the source disc.
-2. Prompt operator to insert a blank disc (cdemu disc swap in dev).
+2. Prompt operator to insert a blank disc (cdemu disc swap in dev). A disc with a session is refused.
 3. Write a single session containing all accumulated directories to the new disc.
 4. Session 0 on the new disc is flagged as a migration in the audit log.
 

@@ -720,6 +720,13 @@ pub trait Archive {
         Err(Abort::new("write_migration not supported"))
     }
 
+    /// Add a seed session to the disc in use. Only the RefreshDisc ceremony does
+    /// this.
+    #[cfg(feature = "dev-burn")]
+    fn write_seed(&mut self, _files: &[MigrationFile]) -> Result<(), Abort> {
+        Err(Abort::new("write_seed not supported"))
+    }
+
     /// Write the Track 1 "landing pad" session to a blank disc. Like
     /// [`Self::write_migration`] it bypasses intent/record typestate (it is a
     /// self-describing seed, not a state mutation), but uses a distinct

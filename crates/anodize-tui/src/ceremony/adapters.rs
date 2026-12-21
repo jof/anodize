@@ -26,7 +26,7 @@ use super::io::{
 };
 use super::prompt::Prompt;
 use super::scripts::recover_rekey::LOST_REKEY_HINT;
-use crate::media::{self, BurnProgress, IsoFile, SessionEntry};
+use crate::media::{self, BurnProgress, DiscId, IsoFile, Refusal, SessionEntry, Target};
 use anodize_audit::{genesis_hash, AuditLog};
 use anodize_config::state::{SessionState, SssMetadata, STATE_FILENAME};
 use anodize_hsm::{
@@ -521,6 +521,8 @@ fn unique_shuttle_path(shuttle_mount: &Path, name: &str) -> PathBuf {
 pub struct DiscArchive<'a> {
     bridge: &'a Bridge,
     dev: Option<PathBuf>,
+    /// The disc from the setup scan, with what was burned since.
+    disc_id: DiscId,
     prior_sessions: Vec<SessionEntry>,
     shuttle_mount: PathBuf,
     staging: PathBuf,
@@ -537,6 +539,7 @@ impl<'a> DiscArchive<'a> {
     pub fn new(
         bridge: &'a Bridge,
         dev: Option<PathBuf>,
+        disc_id: DiscId,
         prior_sessions: Vec<SessionEntry>,
         shuttle_mount: PathBuf,
         staging: PathBuf,
@@ -549,6 +552,7 @@ impl<'a> DiscArchive<'a> {
         Self {
             bridge,
             dev,
+            disc_id,
             prior_sessions,
             shuttle_mount,
             staging,
@@ -568,7 +572,10 @@ impl<'a> DiscArchive<'a> {
     /// from the main thread's ticks) and drains the background writer's progress
     /// channel to completion. On success the burned session becomes a prior
     /// session for the next burn (the superset invariant).
-    fn burn(&mut self, session: SessionEntry) -> Result<String, Abort> {
+    ///
+    /// If `target` is not in the drive, the operator can put it there and try
+    /// again: the HSM may already have done its part.
+    fn burn(&mut self, session: SessionEntry, target: Target) -> Result<String, Abort> {
         let dev = self
             .dev
             .clone()
@@ -589,11 +596,21 @@ impl<'a> DiscArchive<'a> {
             log: burn_log.clone(),
         });
 
-        let (tx, rx) = mpsc::channel();
-        media::write_session(&dev, &self.prior_sessions, session.clone(), false, tx);
+        let start = || {
+            let (tx, rx) = mpsc::channel();
+            let (prior, session) = (&self.prior_sessions, session.clone());
+            media::write_session(&dev, target.clone(), prior, session, false, tx);
+            rx
+        };
+        let mut rx = start();
         let mut verify_failed: Option<(String, u16)> = None;
         loop {
             match rx.recv() {
+                Ok(BurnProgress::Written(id)) => self.disc_id = id,
+                Ok(BurnProgress::Refused(why)) => {
+                    self.wait_for_disc(&why, &target)?;
+                    rx = start();
+                }
                 Ok(BurnProgress::Step(s)) => {
                     tracing::info!(step = %s, "disc burn");
                     self.bridge.log(format!("[burn {dir}] {s}"));
@@ -669,6 +686,58 @@ impl<'a> DiscArchive<'a> {
 
         self.prior_sessions.push(session);
         Ok(dir)
+    }
+
+    /// Burn on the disc that this ceremony started with.
+    fn burn_here(&mut self, session: SessionEntry) -> Result<String, Abort> {
+        let target = Target::Disc(self.disc_id.clone());
+        self.burn(session, target)
+    }
+
+    /// Nothing was written. Have the operator change the disc, or abort.
+    fn wait_for_disc(&self, why: &Refusal, target: &Target) -> Result<(), Abort> {
+        let problem = match why {
+            Refusal::OtherDisc => "This is not the disc that this ceremony started with.".into(),
+            other => other.to_string(),
+        };
+        self.bridge.log(format!("[burn] refused: {problem}"));
+        let mut body = vec![format!("  {problem}")];
+        if *why != Refusal::NoDisc {
+            body.push("  Nothing was written to it.".into());
+        }
+        body.push(String::new());
+        body.extend(match target {
+            Target::Blank => vec!["  Insert a blank disc.".into()],
+            Target::Disc(_) => vec![
+                "  Insert the disc that this ceremony started with. If it is already in,".into(),
+                "  wait a moment before you try again.".into(),
+            ],
+        });
+        body.extend([
+            String::new(),
+            "  [1]  Try again".into(),
+            "  [Esc]  Abort ceremony".into(),
+        ]);
+        let title = "Check the Disc".into();
+        match self.bridge.ask(Prompt::Confirm { title, body })? {
+            super::prompt::Response::Abort => Err(Abort::new(problem)),
+            _ => Ok(()),
+        }
+    }
+
+    /// One session with these files, and nothing in the audit log.
+    fn files_session(&self, files: &[MigrationFile], suffix: &str) -> SessionEntry {
+        SessionEntry {
+            dir_name: media::session_dir_name(self.timestamp) + suffix,
+            timestamp: self.timestamp,
+            files: files
+                .iter()
+                .map(|f| IsoFile {
+                    name: f.name.clone(),
+                    data: f.data.clone(),
+                })
+                .collect(),
+        }
     }
 }
 
@@ -857,7 +926,7 @@ impl Archive for DiscArchive<'_> {
             &event,
             &self.prior_sessions,
         )?;
-        let dir = self.burn(session)?;
+        let dir = self.burn_here(session)?;
         self.bridge.log(format!("Intent committed: {dir}"));
         Ok(IntentCommitted::new(dir))
     }
@@ -897,7 +966,7 @@ impl Archive for DiscArchive<'_> {
         )?;
         // Sorts after "-intent" and before "-record", which share its timestamp.
         session.dir_name = media::session_dir_name(self.timestamp) + "-prepared";
-        let dir = self.burn(session)?;
+        let dir = self.burn_here(session)?;
         self.bridge.log(format!("New shares committed: {dir}"));
         Ok(RekeyPrepared::new())
     }
@@ -921,7 +990,7 @@ impl Archive for DiscArchive<'_> {
             self.base_state.as_ref(),
             &record,
         )?;
-        let dir = self.burn(session)?;
+        let dir = self.burn_here(session)?;
         self.bridge.log(format!("Record committed: {dir}"));
         Ok(RecordCommitted::new(dir))
     }
@@ -987,40 +1056,27 @@ impl Archive for DiscArchive<'_> {
                 Some(StateDelta::default()),
             ),
         )?;
-        let dir = self.burn(session)?;
+        let dir = self.burn_here(session)?;
         self.bridge.log(format!("Note committed: {dir}"));
         Ok(())
     }
 
     fn write_migration(&mut self, files: &[MigrationFile]) -> Result<(), Abort> {
-        let session = SessionEntry {
-            dir_name: media::session_dir_name(self.timestamp) + "-migrate",
-            timestamp: self.timestamp,
-            files: files
-                .iter()
-                .map(|f| IsoFile {
-                    name: f.name.clone(),
-                    data: f.data.clone(),
-                })
-                .collect(),
-        };
-        self.burn(session)?;
+        let session = self.files_session(files, "-migrate");
+        self.burn(session, Target::Blank)?;
         Ok(())
     }
 
     fn write_landing_pad(&mut self, files: &[MigrationFile]) -> Result<(), Abort> {
-        let session = SessionEntry {
-            dir_name: media::session_dir_name(self.timestamp) + "-landing",
-            timestamp: self.timestamp,
-            files: files
-                .iter()
-                .map(|f| IsoFile {
-                    name: f.name.clone(),
-                    data: f.data.clone(),
-                })
-                .collect(),
-        };
-        self.burn(session)?;
+        let session = self.files_session(files, "-landing");
+        self.burn(session, Target::Blank)?;
+        Ok(())
+    }
+
+    #[cfg(feature = "dev-burn")]
+    fn write_seed(&mut self, files: &[MigrationFile]) -> Result<(), Abort> {
+        let session = self.files_session(files, "-migrate");
+        self.burn_here(session)?;
         Ok(())
     }
 }

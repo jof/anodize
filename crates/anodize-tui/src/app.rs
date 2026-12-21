@@ -802,6 +802,7 @@ impl App {
     fn archive_config(&self) -> crate::ceremony::run::ArchiveConfig {
         crate::ceremony::run::ArchiveConfig {
             dev: self.disc.optical_dev.clone(),
+            disc_id: self.disc.disc_id.clone(),
             prior_sessions: self.disc.prior_sessions.clone(),
             shuttle_mount: self.shuttle_mount.clone(),
             staging: self.host.staging.clone(),

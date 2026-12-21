@@ -21,7 +21,7 @@ use ratatui::{
     Frame,
 };
 
-use crate::media::{BurnProgress, SessionEntry};
+use crate::media::{BurnProgress, DiscId, Refusal, SessionEntry, Target};
 
 /// Without its newest session, a disc cannot be compared with another one.
 fn refuse_lost_newest(which: &str, scan: &crate::media::DiscScan) -> Result<(), String> {
@@ -66,6 +66,8 @@ pub struct DiscSyncState {
     master_summary: String,
 
     // ── Target disc data ────────────────────────────────────────────────
+    /// The disc as it was scanned, with the tracks written since.
+    target_id: DiscId,
     target_session_count: usize,
     target_summary: String,
     delta_count: usize,
@@ -90,6 +92,7 @@ impl DiscSyncState {
             master_sessions: Vec::new(),
             master_genesis: None,
             master_summary: String::new(),
+            target_id: DiscId::default(),
             target_session_count: 0,
             target_summary: String::new(),
             delta_count: 0,
@@ -204,6 +207,7 @@ impl DiscSyncState {
 
         self.target_session_count = target_sessions.len();
         self.target_summary = scan.capacity_summary.clone();
+        self.target_id = scan.id;
         self.delta_count = delta;
         self.scroll = 0;
 
@@ -235,7 +239,8 @@ impl DiscSyncState {
         let prior = &self.master_sessions[..session_end - 1];
         let new = self.master_sessions[session_end - 1].clone();
         let (tx, rx) = mpsc::channel();
-        crate::media::write_session(dev, prior, new, false, tx);
+        let target = Target::Disc(self.target_id.clone());
+        crate::media::write_session(dev, target, prior, new, false, tx);
         rx
     }
 
@@ -282,6 +287,23 @@ impl DiscSyncState {
                     self.burn_track_total,
                     msg,
                 ));
+            }
+            Ok(BurnProgress::Written(id)) => self.target_id = id,
+            Ok(BurnProgress::Refused(why)) => {
+                let why = match why {
+                    Refusal::OtherDisc => {
+                        "The disc in the drive is not the one that was scanned.".into()
+                    }
+                    other => other.to_string(),
+                };
+                self.phase = SyncPhase::Error(format!(
+                    "Sync stopped — {} of {} track(s) written.\n\
+                     {why}\n\
+                     The next track was not written. Scan the backup disc again to go on.",
+                    self.burn_track_idx, self.burn_track_total,
+                ));
+                self.burn_step = None;
+                self.burn_rx = None;
             }
             Ok(BurnProgress::Done(Ok(()))) if self.rechecking => self.go_on_after_recheck(dev),
             Ok(BurnProgress::Done(Ok(()))) => {

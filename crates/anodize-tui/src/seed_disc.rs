@@ -16,7 +16,7 @@ use std::time::SystemTime;
 use clap::Parser;
 
 use media::iso9660::{IsoFile, SessionEntry};
-use media::{scan_disc, session_dir_name, write_session, BurnProgress};
+use media::{scan_disc, session_dir_name, write_session, BurnProgress, Target};
 
 #[derive(Parser)]
 #[command(
@@ -66,12 +66,21 @@ fn main() -> anyhow::Result<()> {
     );
 
     let (tx, rx) = mpsc::channel();
-    write_session(dev, &scan.sessions, new_session, false, tx);
+    write_session(
+        dev,
+        Target::Disc(scan.id),
+        &scan.sessions,
+        new_session,
+        false,
+        tx,
+    );
 
     // Print progress until Done
     for msg in rx {
         match msg {
             BurnProgress::Step(s) => eprintln!("  {s}"),
+            BurnProgress::Written(_) => {}
+            BurnProgress::Refused(why) => anyhow::bail!("nothing was written: {why}"),
             BurnProgress::Done(Ok(())) => {
                 eprintln!("Done — session written, disc NOT finalized.");
                 return Ok(());

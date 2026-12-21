@@ -17,7 +17,7 @@ use anodize_config::HsmBackendKind;
 use crate::components::custodian_setup::CustodianSetup;
 use crate::components::share_input::ShareInput;
 use crate::components::share_reveal::ShareReveal;
-use crate::media::SessionEntry;
+use crate::media::{DiscId, SessionEntry};
 
 use super::adapters::{DiscArchive, HsmVault};
 use super::harness::{Bridge, CeremonyHandle, ChannelOperator};
@@ -48,6 +48,7 @@ pub struct VaultConfig {
 /// Disc/shuttle configuration, captured from the live disc context before spawn.
 pub struct ArchiveConfig {
     pub dev: Option<PathBuf>,
+    pub disc_id: DiscId,
     pub prior_sessions: Vec<SessionEntry>,
     pub shuttle_mount: PathBuf,
     pub staging: PathBuf,
@@ -105,6 +106,7 @@ impl CeremonyRun {
             let mut arc = DiscArchive::new(
                 &bridge,
                 archive.dev,
+                archive.disc_id,
                 archive.prior_sessions,
                 archive.shuttle_mount,
                 archive.staging,
@@ -144,6 +146,7 @@ impl CeremonyRun {
             let mut arc = DiscArchive::new(
                 &bridge,
                 archive.dev,
+                archive.disc_id,
                 archive.prior_sessions,
                 archive.shuttle_mount,
                 archive.staging,
@@ -181,6 +184,7 @@ impl CeremonyRun {
             let mut arc = DiscArchive::new(
                 &bridge,
                 archive.dev,
+                archive.disc_id,
                 archive.prior_sessions,
                 archive.shuttle_mount,
                 archive.staging,
@@ -221,6 +225,7 @@ impl CeremonyRun {
             let mut arc = DiscArchive::new(
                 &bridge,
                 archive.dev,
+                archive.disc_id,
                 archive.prior_sessions,
                 archive.shuttle_mount,
                 archive.staging,
@@ -260,6 +265,7 @@ impl CeremonyRun {
             let mut arc = DiscArchive::new(
                 &bridge,
                 archive.dev,
+                archive.disc_id,
                 archive.prior_sessions,
                 archive.shuttle_mount,
                 archive.staging,
@@ -297,6 +303,7 @@ impl CeremonyRun {
             let mut arc = DiscArchive::new(
                 &bridge,
                 archive.dev,
+                archive.disc_id,
                 archive.prior_sessions,
                 archive.shuttle_mount,
                 archive.staging,
@@ -336,6 +343,7 @@ impl CeremonyRun {
             let mut arc = DiscArchive::new(
                 &bridge,
                 archive.dev,
+                archive.disc_id,
                 archive.prior_sessions,
                 archive.shuttle_mount,
                 archive.staging,
@@ -368,6 +376,7 @@ impl CeremonyRun {
             let mut arc = DiscArchive::new(
                 &bridge,
                 archive.dev,
+                archive.disc_id,
                 archive.prior_sessions,
                 archive.shuttle_mount,
                 archive.staging,
@@ -397,6 +406,7 @@ impl CeremonyRun {
             let mut arc = DiscArchive::new(
                 &bridge,
                 archive.dev,
+                archive.disc_id,
                 archive.prior_sessions,
                 archive.shuttle_mount,
                 archive.staging,
@@ -429,6 +439,7 @@ impl CeremonyRun {
             let mut arc = DiscArchive::new(
                 &bridge,
                 archive.dev,
+                archive.disc_id,
                 archive.prior_sessions,
                 archive.shuttle_mount,
                 archive.staging,
@@ -456,6 +467,7 @@ impl CeremonyRun {
             let mut arc = DiscArchive::new(
                 &bridge,
                 archive.dev,
+                archive.disc_id,
                 archive.prior_sessions,
                 archive.shuttle_mount,
                 archive.staging,
@@ -496,6 +508,7 @@ impl CeremonyRun {
             let mut arc = DiscArchive::new(
                 &bridge,
                 archive.dev,
+                archive.disc_id,
                 archive.prior_sessions,
                 archive.shuttle_mount,
                 archive.staging,

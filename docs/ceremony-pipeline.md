@@ -39,6 +39,8 @@ After setup completes, the operator selects an operation from a numbered menu. E
 5. **Execute** — HSM login with reconstructed PIN, perform the crypto operation (keygen, sign, CRL), HSM logout.
 6. **Export** — Write record session to disc (artifacts + updated audit log), copy artifacts to shuttle USB.
 
+Every session goes to the disc that was scanned in Setup. If another one is in the drive, nothing is written, and the ceremony waits for the right one. See [Which disc is written to](optical-disc.md#which-disc-is-written-to).
+
 ### Phase bar
 
 The TUI displays a phase progress bar showing the current phase. Each phase transitions only forward — there is no back button.

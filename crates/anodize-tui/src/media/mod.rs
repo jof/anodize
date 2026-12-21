@@ -25,8 +25,14 @@ use std::time::SystemTime;
 pub enum BurnProgress {
     /// Human-readable step description, e.g. "Reading disc info…"
     Step(String),
+    /// The session is on the disc, which is now to be recognised by this. The
+    /// drive may still have to confirm it.
+    Written(DiscId),
     /// Terminal message: the write finished (success or failure).
     Done(Result<()>),
+    /// Terminal message: nothing was written, because the right disc is not in
+    /// the drive.
+    Refused(Refusal),
     /// The write+sync+close succeeded but post-burn verification failed.
     /// The data is physically on the disc; only the DMA/TOC readback didn't
     /// confirm. The caller should offer the operator a retry through
@@ -38,14 +44,16 @@ pub enum BurnProgress {
 }
 
 use anyhow::{Context, Result};
+use sha2::{Digest, Sha256};
 
 use mmc::{
     close_track_session, get_current_profile, max_sessions_for_profile, profile_is_cd,
     profile_is_rewritable, profile_name, read_disc_info, read_sectors, read_track_info,
     reserve_track, resolve_open_track, send_opc, set_write_parameters, synchronize_cache,
-    wait_drive_ready, write_sectors, CloseTarget, DiscStatus, MultiSession, WriteParams, WriteType,
+    wait_drive_ready, write_sectors, CloseTarget, DiscInfo, DiscStatus, MultiSession, WriteParams,
+    WriteType,
 };
-use sgdev::{SgDev, CDS_DISC_OK};
+use sgdev::{SgDev, CDS_DISC_OK, CDS_NO_DISC, CDS_TRAY_OPEN};
 
 // ── USB diagnostics ──────────────────────────────────────────────────────────
 
@@ -201,6 +209,8 @@ pub struct DiscScan {
     pub sessions_remaining: u16,
     /// Tracks whose session could not be read back, oldest first.
     pub bad_tracks: Vec<BadTrack>,
+    /// For [`write_session`], to recognise this disc by.
+    pub id: DiscId,
 }
 
 /// A track whose session could not be read back.
@@ -330,87 +340,39 @@ pub fn scan_disc(dev: &Path) -> Result<DiscScan, String> {
         return Err("disc is finalized — insert a blank or appendable write-once disc".into());
     }
 
-    // Read sessions from tracks.  Always probe tracks 1..255 regardless of
-    // disc_status — the DMA may not have been updated after a CLOSE SESSION
-    // (BUG-3), causing read_disc_info to report Blank even when data is
-    // present.  On a truly blank disc, read_track_info will fail or tracks
-    // will be marked blank, breaking the loop naturally.
-    let is_cd = profile_is_cd(profile);
     let is_reported_blank = info.status == DiscStatus::Blank;
+    let recorded = recorded_tracks(&sg, &info, profile);
     let mut sessions: Vec<SessionEntry> = Vec::new();
     let mut tracks: Vec<(u8, TrackRead)> = Vec::new();
-    for track_num in 1..=255u8 {
-        // Each closed session has a track, so these must exist. The count may
-        // lag behind after a burn, but it never runs ahead.
-        let in_closed_session = u16::from(track_num) <= info.sessions;
-        let track = match read_track_info(&sg, track_num) {
-            Ok(t) if !t.blank => t,
-            other if in_closed_session => {
-                let reason = match other {
-                    Ok(_) => "the drive reports it as blank".into(),
-                    Err(e) => format!("the drive cannot locate it: {e:#}"),
-                };
-                tracing::warn!("track {track_num}: {reason}");
-                tracks.push((track_num, TrackRead::Unreadable(reason)));
-                continue;
-            }
-            // No more tracks, or the blank/invisible one after the data.
-            _ => break,
-        };
-        let never_closed = !in_closed_session && track.nwa_valid && track.nwa > track.start_lba;
-        // CD-R tracks may have a 150-sector (2-second) Red Book pregap
-        // before the data area.  DVD and BD do not have pregaps.  Only
-        // attempt the pregap-skip probe on CD profiles to avoid issuing
-        // a wasteful (and potentially confusing) extra READ on BD/DVD.
-        // A track that was never closed reports the rest of the disc as its size;
-        // only what lies before the next writable address was recorded.
-        let data_sectors = if track.nwa > track.start_lba {
-            track.size_sectors.min(track.nwa - track.start_lba).max(1)
-        } else {
-            track.size_sectors.max(1)
-        } as usize;
-        let candidates: &[(u32, usize)] = if track.start_lba >= 0x8000_0000 {
-            // Negative LBA (e.g. -150): data starts at absolute LBA 0
-            let gap = 0u32.wrapping_sub(track.start_lba);
-            &[(0u32, data_sectors.saturating_sub(gap as usize).max(1))]
-        } else if is_cd && data_sectors > 150 {
-            // CD: try with 150-sector pregap skip, then without
-            &[
-                (track.start_lba + 150, data_sectors - 150),
-                (track.start_lba, data_sectors),
-            ]
-        } else {
-            // BD-R / DVD-R / small CD tracks: read from track start directly
-            &[(track.start_lba, data_sectors)]
-        };
-        let mut result = Err(anyhow::anyhow!("no data"));
-        let mut cut_off = never_closed;
-        for &(read_lba, read_n) in candidates {
-            let mut image = vec![0u8; read_n * iso9660::SECTOR];
-            result = read_sectors(&sg, read_lba, &mut image).and_then(|()| {
-                iso9660::parse_iso(&image, read_lba).inspect_err(|_| {
-                    cut_off |= iso9660::is_cut_off(&image);
-                })
-            });
-            if result.is_ok() {
-                break;
-            }
-        }
-        let read = match result {
-            Ok(entries) => {
-                let names = entries.iter().map(|e| e.dir_name.clone()).collect();
-                sessions.extend(entries);
+    let mut newest = None;
+    for track in &recorded {
+        let read = match read_track(&sg, track) {
+            Ok(image) => {
+                let names = image.sessions.iter().map(|e| e.dir_name.clone()).collect();
+                sessions.extend(image.sessions);
+                newest = Some((image.lba, image.data));
                 TrackRead::Sessions(names)
             }
-            Err(e) if cut_off => TrackRead::CutOff(format!("{e:#}")),
-            Err(e) => TrackRead::Unreadable(format!("{e:#}")),
+            Err(bad) => bad,
         };
         if let TrackRead::CutOff(reason) | TrackRead::Unreadable(reason) = &read {
-            tracing::warn!("cannot read the session in track {track_num}: {reason}");
+            tracing::warn!(
+                "cannot read the session in track {}: {reason}",
+                track.number
+            );
         }
-        tracks.push((track_num, read));
+        tracks.push((track.number, read));
     }
-    let recorded_tracks = tracks.len();
+    let id = match newest {
+        Some((lba, data)) => DiscId {
+            later_tracks: tracks_after(&recorded, lba).len(),
+            newest: Some(ImageId::new(lba, &data)),
+        },
+        None => DiscId {
+            later_tracks: recorded.len(),
+            newest: None,
+        },
+    };
     let bad_tracks = judge_tracks(tracks);
     sessions.sort_by(|a, b| a.dir_name.cmp(&b.dir_name));
     sessions.dedup_by(|a, b| a.dir_name == b.dir_name);
@@ -426,7 +388,7 @@ pub fn scan_disc(dev: &Path) -> Result<DiscScan, String> {
     // readable or not. A track can hold any number of session directories:
     // after a migration the first one has all those of the old disc.
     let max = max_sessions_for_profile(profile);
-    let used = info.sessions.max(recorded_tracks as u16);
+    let used = info.sessions.max(recorded.len() as u16);
     let remaining = max.saturating_sub(used);
     let name = profile_name(profile);
     let capacity_summary = format!("{name}: {used} used, {remaining} remaining (max {max})");
@@ -436,7 +398,287 @@ pub fn scan_disc(dev: &Path) -> Result<DiscScan, String> {
         capacity_summary,
         sessions_remaining: remaining,
         bad_tracks,
+        id,
     })
+}
+
+/// A track that has data, as the drive describes it.
+struct Track {
+    number: u8,
+    /// `Err` if the drive could not say where it is.
+    place: Result<TrackPlace, String>,
+}
+
+struct TrackPlace {
+    /// Negative on a CD whose first track begins with its pregap.
+    start: i32,
+    sectors: usize,
+    /// Where the image may be: address and number of sectors.
+    candidates: Vec<(u32, usize)>,
+    never_closed: bool,
+}
+
+/// Ask the drive for all tracks with data. Nothing is read from them.
+fn recorded_tracks(sg: &SgDev, info: &DiscInfo, profile: u16) -> Vec<Track> {
+    // Always probe tracks 1..255 regardless of disc_status — the DMA may not
+    // have been updated after a CLOSE SESSION (BUG-3), causing read_disc_info
+    // to report Blank even when data is present.  On a truly blank disc,
+    // read_track_info will fail or tracks will be marked blank, breaking the
+    // loop naturally.
+    let is_cd = profile_is_cd(profile);
+    let mut tracks = Vec::new();
+    for number in 1..=255u8 {
+        // Each closed session has a track, so these must exist. The count may
+        // lag behind after a burn, but it never runs ahead.
+        let in_closed_session = u16::from(number) <= info.sessions;
+        let track = match read_track_info(sg, number) {
+            Ok(t) if !t.blank => t,
+            other if in_closed_session => {
+                let reason = match other {
+                    Ok(_) => "the drive reports it as blank".into(),
+                    Err(e) => format!("the drive cannot locate it: {e:#}"),
+                };
+                tracks.push(Track {
+                    number,
+                    place: Err(reason),
+                });
+                continue;
+            }
+            // No more tracks, or the blank/invisible one after the data.
+            _ => break,
+        };
+        // CD-R tracks may have a 150-sector (2-second) Red Book pregap
+        // before the data area.  DVD and BD do not have pregaps.  Only
+        // attempt the pregap-skip probe on CD profiles to avoid issuing
+        // a wasteful (and potentially confusing) extra READ on BD/DVD.
+        // A track that was never closed reports the rest of the disc as its size;
+        // only what lies before the next writable address was recorded.
+        let data_sectors = if track.nwa > track.start_lba {
+            track.size_sectors.min(track.nwa - track.start_lba).max(1)
+        } else {
+            track.size_sectors.max(1)
+        } as usize;
+        let candidates = if track.start_lba >= 0x8000_0000 {
+            // Negative LBA (e.g. -150): data starts at absolute LBA 0
+            let gap = 0u32.wrapping_sub(track.start_lba);
+            vec![(0u32, data_sectors.saturating_sub(gap as usize).max(1))]
+        } else if is_cd && data_sectors > 150 {
+            // CD: try with 150-sector pregap skip, then without
+            vec![
+                (track.start_lba + 150, data_sectors - 150),
+                (track.start_lba, data_sectors),
+            ]
+        } else {
+            // BD-R / DVD-R / small CD tracks: read from track start directly
+            vec![(track.start_lba, data_sectors)]
+        };
+        tracks.push(Track {
+            number,
+            place: Ok(TrackPlace {
+                start: track.start_lba as i32,
+                sectors: data_sectors,
+                candidates,
+                never_closed: !in_closed_session && track.nwa_valid && track.nwa > track.start_lba,
+            }),
+        });
+    }
+    tracks
+}
+
+/// An image that was read back from a track.
+struct Image {
+    lba: u32,
+    data: Vec<u8>,
+    sessions: Vec<SessionEntry>,
+}
+
+/// Read the image in a track. The error is `CutOff` or `Unreadable`.
+fn read_track(sg: &SgDev, track: &Track) -> Result<Image, TrackRead> {
+    let place = match &track.place {
+        Ok(place) => place,
+        Err(reason) => return Err(TrackRead::Unreadable(reason.clone())),
+    };
+    let mut cut_off = place.never_closed;
+    let mut reason = String::from("no data");
+    for &(lba, sectors) in &place.candidates {
+        let mut data = vec![0u8; sectors * iso9660::SECTOR];
+        let parsed = read_sectors(sg, lba, &mut data).and_then(|()| {
+            iso9660::parse_iso(&data, lba).inspect_err(|_| {
+                cut_off |= iso9660::is_cut_off(&data);
+            })
+        });
+        match parsed {
+            Ok(sessions) => {
+                return Ok(Image {
+                    lba,
+                    data,
+                    sessions,
+                })
+            }
+            Err(e) => reason = format!("{e:#}"),
+        }
+    }
+    Err(if cut_off {
+        TrackRead::CutOff(reason)
+    } else {
+        TrackRead::Unreadable(reason)
+    })
+}
+
+// ── Recognising a disc ────────────────────────────────────────────────────────
+
+/// What a disc is recognised by: the image in its newest readable track, and
+/// that no readable one follows it.
+///
+/// An image has the names and times of all sessions before it, so no two discs
+/// have the same one unless one is a copy of the other. The number of sessions
+/// is not looked at. The default is a disc without any track.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DiscId {
+    newest: Option<ImageId>,
+    /// Tracks after it. None of them could be read.
+    later_tracks: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ImageId {
+    lba: u32,
+    sectors: usize,
+    sha256: [u8; 32],
+}
+
+impl ImageId {
+    fn new(lba: u32, data: &[u8]) -> Self {
+        Self {
+            lba,
+            sectors: data.len() / iso9660::SECTOR,
+            sha256: Sha256::digest(data).into(),
+        }
+    }
+}
+
+/// The disc that a session is meant for.
+#[derive(Debug, Clone)]
+pub enum Target {
+    /// One without any session. A burn that was cut off does not count.
+    Blank,
+    /// The one that was scanned, or last written to.
+    Disc(DiscId),
+}
+
+/// Why nothing was written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refusal {
+    NoDisc,
+    /// A blank disc is needed.
+    NotBlank,
+    OtherDisc,
+    /// It is not known whether it is the right disc, or it cannot be written to.
+    Unusable(String),
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoDisc => write!(f, "There is no disc in the drive."),
+            Self::NotBlank => write!(f, "The disc in the drive is not blank."),
+            Self::OtherDisc => write!(f, "The disc in the drive is not the right one."),
+            Self::Unusable(e) => write!(f, "The disc in the drive cannot be used: {e}"),
+        }
+    }
+}
+
+/// The tracks after the one that has the sector `lba`.
+fn tracks_after(tracks: &[Track], lba: u32) -> &[Track] {
+    let with_it = tracks
+        .iter()
+        .rposition(|t| t.place.as_ref().is_ok_and(|p| p.start <= lba as i32));
+    &tracks[with_it.map_or(0, |i| i + 1)..]
+}
+
+/// Open the drive if `target` is in it. Changes nothing on any disc.
+fn open_target(dev: &Path, target: &Target) -> Result<(SgDev, DiscInfo, u16), Refusal> {
+    let unusable = |e: anyhow::Error| Refusal::Unusable(format!("{e:#}"));
+    let sg = SgDev::open(dev).map_err(unusable)?;
+    let status = || sg.drive_status().map_err(unusable);
+    if matches!(status()?, CDS_NO_DISC | CDS_TRAY_OPEN) {
+        return Err(Refusal::NoDisc);
+    }
+    // The disc may have just been inserted, and after CLOSE SESSION the drive
+    // may still be writing lead-out / updating the Disc Management Structure.
+    // Physical USB drives (BUFFALO, etc.) can stay busy for tens of seconds.
+    // libburn uses the same TUR polling pattern before every write sequence.
+    wait_drive_ready(&sg, std::time::Duration::from_secs(120)).map_err(unusable)?;
+    if status()? != CDS_DISC_OK {
+        return Err(Refusal::NoDisc);
+    }
+
+    // No scan accepts a rewritable or finalized disc, so it is another one.
+    let if_blank_needed = |why| match target {
+        Target::Blank => why,
+        Target::Disc(_) => Refusal::OtherDisc,
+    };
+    let profile = get_current_profile(&sg).unwrap_or(0);
+    if profile_is_rewritable(profile) {
+        let reason = format!("it is rewritable (profile {profile:#06x})");
+        return Err(if_blank_needed(Refusal::Unusable(reason)));
+    }
+    let info = read_disc_info(&sg).map_err(unusable)?;
+    if !info.status.is_appendable() {
+        return Err(if_blank_needed(Refusal::NotBlank));
+    }
+
+    let tracks = recorded_tracks(&sg, &info, profile);
+    match target {
+        Target::Blank => {
+            for t in tracks.iter().rev() {
+                if !matches!(read_track(&sg, t), Err(TrackRead::CutOff(_))) {
+                    return Err(Refusal::NotBlank);
+                }
+            }
+        }
+        Target::Disc(id) => recognise(&sg, &tracks, id)?,
+    }
+    Ok((sg, info, profile))
+}
+
+/// Check that a disc with these `tracks` is the one that `id` was taken from,
+/// and that nobody has added a session since.
+///
+/// Reads the newest image, and tracks after it only if there were any.
+fn recognise(sg: &SgDev, tracks: &[Track], id: &DiscId) -> Result<(), Refusal> {
+    let later = match &id.newest {
+        Some(image) => tracks_after(tracks, image.lba),
+        None => tracks,
+    };
+    if later.len() != id.later_tracks {
+        return Err(Refusal::OtherDisc);
+    }
+    if let Some(image) = &id.newest {
+        let mut data = vec![0u8; image.sectors * iso9660::SECTOR];
+        if let Err(e) = read_sectors(sg, image.lba, &mut data) {
+            let end = image.lba as usize + image.sectors;
+            let recorded = tracks[..tracks.len() - later.len()]
+                .last()
+                .and_then(|t| t.place.as_ref().ok())
+                .is_some_and(|p| (i64::from(p.start) + p.sectors as i64) >= end as i64);
+            return Err(if recorded {
+                Refusal::Unusable(format!("its newest session cannot be read: {e:#}"))
+            } else {
+                Refusal::OtherDisc
+            });
+        }
+        if ImageId::new(image.lba, &data) != *image {
+            return Err(Refusal::OtherDisc);
+        }
+    }
+    match later.iter().find(|t| read_track(sg, t).is_ok()) {
+        Some(t) => Err(Refusal::Unusable(format!(
+            "track {} could not be read before, but now it can. Start again from Setup",
+            t.number
+        ))),
+        None => Ok(()),
+    }
 }
 
 // ── Session superset invariant ─────────────────────────────────────────────────
@@ -494,13 +736,15 @@ pub(crate) fn backfill_from_all(prior: &[SessionEntry], new: &mut SessionEntry) 
 
 // ── Session write ─────────────────────────────────────────────────────────────
 
-/// Write a new TAO session to `dev`.
-/// `prior_sessions` are the sessions already on disc; `new_session` is the one
-/// being added.  Missing files from the immediately preceding session are
+/// Write a new TAO session to `dev`, but only if `target` is in it. Otherwise
+/// the result is `Refused`, and no disc was changed.
+/// `prior_sessions` are the sessions that the image repeats; `new_session` is
+/// the one being added.  Missing files from the immediately preceding session are
 /// automatically carried forward into `new_session` (the superset invariant).
 /// Set `is_final` to close the disc after this session.
 pub fn write_session(
     dev: &Path,
+    target: Target,
     prior_sessions: &[SessionEntry],
     new_session: SessionEntry,
     is_final: bool,
@@ -509,7 +753,7 @@ pub fn write_session(
     let dev = dev.to_path_buf();
     let prior = prior_sessions.to_vec();
     std::thread::spawn(move || {
-        let result = write_session_inner(&dev, &prior, new_session, is_final, &progress);
+        let result = write_session_inner(&dev, &target, &prior, new_session, is_final, &progress);
         match result {
             Ok(WriteOutcome::Verified) => {
                 progress.send(BurnProgress::Done(Ok(()))).ok();
@@ -525,6 +769,10 @@ pub fn write_session(
                     })
                     .ok();
             }
+            Ok(WriteOutcome::Refused(why)) => {
+                tracing::warn!("write_session: nothing written: {why}");
+                progress.send(BurnProgress::Refused(why)).ok();
+            }
             Err(e) => {
                 progress.send(BurnProgress::Done(Err(e))).ok();
             }
@@ -536,6 +784,7 @@ pub fn write_session(
 /// failure (the disc may be damaged) from a verification-only failure (data is
 /// on disc but the DMA/TOC readback hasn't caught up).
 enum WriteOutcome {
+    Refused(Refusal),
     Verified,
     VerifyFailed {
         reason: String,
@@ -550,52 +799,30 @@ fn step(progress: &Sender<BurnProgress>, msg: impl Into<String>) {
 
 fn write_session_inner(
     dev: &Path,
+    target: &Target,
     prior_sessions: &[SessionEntry],
     mut new_session: SessionEntry,
     is_final: bool,
     progress: &Sender<BurnProgress>,
 ) -> Result<WriteOutcome> {
-    step(progress, format!("Opening {}…", dev.display()));
-    tracing::info!("write_session_inner: opening {}", dev.display());
-    let sg = SgDev::open(dev).with_context(|| format!("open optical device {}", dev.display()))?;
-    tracing::info!("write_session_inner: device opened");
-
-    // Defense in depth: refuse to write to rewritable media even if caller already checked
-    step(progress, "Checking media profile…");
-    let profile = get_current_profile(&sg).unwrap_or(0);
-    if profile_is_rewritable(profile) {
-        anyhow::bail!("refusing to write to rewritable media (profile {profile:#06x})");
-    }
+    // Only reads. The write then uses the same open device.
+    step(progress, format!("Checking the disc in {}…", dev.display()));
+    tracing::info!(
+        "write_session_inner: checking the disc in {}",
+        dev.display()
+    );
+    let (sg, mut info, profile) = match open_target(dev, target) {
+        Ok(opened) => opened,
+        Err(why) => return Ok(WriteOutcome::Refused(why)),
+    };
     let is_bdr = matches!(profile, 0x0041 | 0x0042);
-    let media_name = profile_name(profile);
     tracing::info!(
         profile = format_args!("{profile:#06x}"),
-        is_bdr,
-        "write_session_inner: profile"
-    );
-
-    // Verify disc is appendable
-    step(progress, format!("Reading disc info ({media_name})…"));
-    tracing::info!("write_session_inner: reading disc info");
-    let mut info = read_disc_info(&sg).context("READ DISC INFORMATION")?;
-    if !info.status.is_appendable() {
-        anyhow::bail!("disc is not appendable (status={:?})", info.status);
-    }
-    tracing::info!(
+        media = profile_name(profile),
         status = ?info.status,
         sessions = info.sessions,
-        "write_session_inner: disc info OK"
+        "write_session_inner: this is the right disc"
     );
-
-    // Wait for drive readiness — after CLOSE SESSION the drive may still be
-    // writing lead-out / updating the Disc Management Structure.  Physical USB
-    // drives (BUFFALO, etc.) can stay busy for tens of seconds.  libburn uses
-    // the same TUR polling pattern before every write sequence.
-    step(progress, "Waiting for drive ready…");
-    tracing::info!("write_session_inner: TEST UNIT READY poll");
-    wait_drive_ready(&sg, std::time::Duration::from_secs(120))
-        .context("drive not ready before write")?;
-    tracing::info!("write_session_inner: drive ready");
 
     // Resolve NWA using the portable strategy from libburn:
     // query by last_track_l (primary), 0xFF invisible track (fallback),
@@ -707,6 +934,7 @@ fn write_session_inner(
     const CHUNK_SECTORS: usize = 32;
     let chunk_bytes = CHUNK_SECTORS * iso9660::SECTOR;
     let mut written_sectors = 0u32;
+    let mut written = Sha256::new();
 
     for (i, chunk) in image.chunks(chunk_bytes).enumerate() {
         // Pad last chunk to sector boundary if needed
@@ -729,6 +957,7 @@ fn write_session_inner(
             "WRITE(10)"
         );
         write_sectors(&sg, lba, &padded).context("WRITE(10)")?;
+        written.update(&padded);
         written_sectors += (padded.len() / iso9660::SECTOR) as u32;
     }
     step(
@@ -806,6 +1035,16 @@ fn write_session_inner(
     tracing::info!(is_final, ?close, "write_session_inner: closing");
     close_track_session(&sg, close).context("CLOSE SESSION/DISC")?;
     tracing::info!("write_session_inner: close done");
+    progress
+        .send(BurnProgress::Written(DiscId {
+            newest: Some(ImageId {
+                lba: nwa,
+                sectors: written_sectors as usize,
+                sha256: written.finalize().into(),
+            }),
+            later_tracks: 0,
+        }))
+        .ok();
 
     // ── Post-burn verification ────────────────────────────────────────────
     //

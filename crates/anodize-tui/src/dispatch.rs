@@ -123,6 +123,7 @@ impl App {
                     if !need_blank {
                         self.disc.prior_sessions = scan.sessions;
                         self.disc.bad_tracks = scan.bad_tracks;
+                        self.disc.disc_id = scan.id;
                         let state = load_session_state_from_sessions(&self.disc.prior_sessions);
                         let revoked = load_revocation_from_sessions(&self.disc.prior_sessions);
                         self.disc.unusable_file =

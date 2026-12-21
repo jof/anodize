@@ -6,7 +6,7 @@ use std::sync::mpsc::Receiver;
 use anodize_config::state::SessionState;
 
 use crate::helpers::UnusableFile;
-use crate::media::{BadTrack, SessionEntry};
+use crate::media::{BadTrack, DiscId, SessionEntry};
 
 /// Disc / session management state.
 pub struct DiscContext {
@@ -15,6 +15,8 @@ pub struct DiscContext {
     /// Tracks whose session is missing from `prior_sessions`.
     pub bad_tracks: Vec<BadTrack>,
     pub sessions_remaining: Option<u16>,
+    /// What the scanned disc is recognised by before anything is written.
+    pub disc_id: DiscId,
     pub session_state: Option<SessionState>,
     /// The newest STATE.JSON or REVOKED.TOML, if it is of no use.
     pub unusable_file: Option<UnusableFile>,
@@ -40,6 +42,7 @@ impl DiscContext {
             prior_sessions: Vec::new(),
             bad_tracks: Vec::new(),
             sessions_remaining: None,
+            disc_id: DiscId::default(),
             session_state: None,
             unusable_file: None,
             disc_scan_rx: None,
