@@ -110,6 +110,12 @@ fixtures' HSMs with their original shares.
 | Signing key | 0x0100 | `key_label` from the profile | P-384; sign-ecdsa and exportable-under-wrap |
 | Wrap key | 0x0200 | `anodize-wrap` | AES-256-CCM, shared by paired devices |
 
+Every device is set to log its use for good (force audit and 12 commands at
+"fix"), and then stops working when its log is full. Current code empties the
+log in time. Spares set up by releases up to December 2026 lack the setting
+until the next Key Backup. Those releases can use a spare that has it, just as
+they use a primary.
+
 **SoftHSM2** (development only). Tokens are found by `token_label`, keys by
 `key_label`.
 

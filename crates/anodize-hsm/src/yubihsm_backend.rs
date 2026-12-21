@@ -10,8 +10,8 @@ use sha2::Digest as _;
 
 use crate::yubihsm_usb as usb;
 use crate::{
-    BackupResult, BackupTarget, Hsm, HsmAuditEntry, HsmAuditSnapshot, HsmBackend, HsmBackup,
-    HsmDeviceInfo, HsmError, HsmInventory, KeyHandle, KeySpec, Result, SignMech, SlotTokenInfo,
+    BackupResult, BackupTarget, Hsm, HsmAuditSnapshot, HsmBackend, HsmBackup, HsmDeviceInfo,
+    HsmError, HsmInventory, KeyHandle, KeySpec, Result, SignMech, SlotTokenInfo,
 };
 
 // Default auth key slot on factory-fresh YubiHSM2 devices.
@@ -173,172 +173,202 @@ impl HsmBackend for YubiHsmBackend {
             ))
         })?;
 
-        // 1. Connect with factory-default credentials to the specific device.
-
-        let client = usb::open(
-            *serial,
-            DEFAULT_AUTH_KEY_ID,
-            DEFAULT_AUTH_PASSWORD.as_bytes(),
-            true,
-        )
-        .map_err(|e| {
-            HsmError::BackendError(format!("YubiHSM bootstrap connect ({serial}): {e}"))
-        })?;
-
-        // 1a. Drain the audit log as the very first operation after opening a session.
-        //
-        // GetLogEntries and SetLogIndex are always allowed by the YubiHSM — they
-        // are explicitly exempt from Force Audit blocking even when the log is full.
-        // All other auditable commands (including PutAuthenticationKey below) are
-        // blocked when Force Audit = Fix AND the log is full.  A prior failed
-        // bootstrap may have left the device in exactly that state, so we drain
-        // unconditionally here before touching anything else.
-        let pre_log = client
-            .get_log_entries()
-            .map_err(|e| HsmError::BackendError(format!("get_log_entries (pre-drain): {e}")))?;
-        if let Some(last) = pre_log.entries.last() {
-            client
-                .set_log_index(last.item)
-                .map_err(|e| HsmError::BackendError(format!("set_log_index (pre-drain): {e}")))?;
-        }
-        tracing::info!(
-            "YubiHSM bootstrap: pre-drained {} log entries",
-            pre_log.entries.len()
-        );
-
-        // 1b. Remove the anodize auth key if it already exists from a prior
-        //     partial bootstrap.  After the drain the log has room, so
-        //     DeleteObject is unblocked even if Force Audit = Fix.
-        //     Ignore ObjectNotFound — that is the expected case on a fresh device.
-        if let Err(e) = client.delete_object(
-            ANODIZE_AUTH_KEY_ID,
-            yubihsm::object::Type::AuthenticationKey,
-        ) {
-            let msg = e.to_string();
-            if !msg.contains("ObjectNotFound") && !msg.contains("object not found") {
-                return Err(HsmError::BackendError(format!(
-                    "delete existing anodize auth key: {e}"
-                )));
-            }
-            tracing::debug!(
-                "YubiHSM bootstrap: anodize auth key {ANODIZE_AUTH_KEY_ID} not present (fresh device)"
-            );
-        } else {
-            tracing::info!(
-                "YubiHSM bootstrap: removed stale anodize auth key {ANODIZE_AUTH_KEY_ID} from partial bootstrap"
-            );
-        }
-
-        // 2. Create a new auth key (ID 2) derived from the SSS user_pin.
-        //    This replaces the factory default for future sessions.
-        let auth_key =
-            yubihsm::authentication::Key::derive_from_password(user_pin.expose_secret().as_bytes());
-        client
-            .put_authentication_key(
-                ANODIZE_AUTH_KEY_ID,
-                yubihsm::object::Label::from_bytes(b"anodize-auth")
-                    .map_err(|e| HsmError::BackendError(format!("label: {e}")))?,
-                yubihsm::Domain::all(),
-                yubihsm::Capability::all(),
-                yubihsm::Capability::all(), // delegated
-                yubihsm::authentication::Algorithm::default(),
-                auth_key,
-            )
-            .map_err(|e| HsmError::BackendError(format!("put_authentication_key: {e}")))?;
-
-        tracing::info!("YubiHSM bootstrap: created auth key {ANODIZE_AUTH_KEY_ID}");
-
-        // 2a. Enable Force Audit permanently — HSM blocks ops when log is full.
-        //     The log has room now (drained above), so this call cannot be blocked.
-        //     Once set to Fix the firmware rejects any further SetOption for this
-        //     flag (including setting it to Fix again) with InvalidData.  Treat
-        //     InvalidData as "already Fix" and continue.
-        match client.set_force_audit_option(yubihsm::audit::AuditOption::Fix) {
-            Ok(()) => tracing::info!("YubiHSM bootstrap: force audit set to Fix"),
-            Err(ref e) if e.device_error() == Some(yubihsm::device::ErrorKind::InvalidData) => {
-                tracing::info!("YubiHSM bootstrap: force audit already Fix — skipping");
-            }
-            Err(e) => {
-                return Err(HsmError::BackendError(format!(
-                    "set_force_audit_option: {e}"
-                )))
-            }
-        }
-
-        // 2b. Fix per-command audit for all security-critical commands.
-        //     Same InvalidData guard: once a command's audit is set to Fix it
-        //     cannot be changed, so a repeat bootstrap attempt would get rejected.
-        const FIXED_AUDIT_COMMANDS: &[yubihsm::command::Code] = &[
-            yubihsm::command::Code::SignEcdsa,
-            yubihsm::command::Code::GenerateAsymmetricKey,
-            yubihsm::command::Code::GetPublicKey,
-            yubihsm::command::Code::PutAuthenticationKey,
-            yubihsm::command::Code::ChangeAuthenticationKey,
-            yubihsm::command::Code::DeleteObject,
-            yubihsm::command::Code::PutWrapKey,
-            yubihsm::command::Code::ExportWrapped,
-            yubihsm::command::Code::ImportWrapped,
-            yubihsm::command::Code::GetObjectInfo,
-            yubihsm::command::Code::GetLogEntries,
-            yubihsm::command::Code::SetOption,
-        ];
-
-        for &cmd in FIXED_AUDIT_COMMANDS {
-            match client.set_command_audit_option(cmd, yubihsm::audit::AuditOption::Fix) {
-                Ok(()) => {}
-                Err(ref e) if e.device_error() == Some(yubihsm::device::ErrorKind::InvalidData) => {
-                    tracing::debug!("YubiHSM bootstrap: {cmd:?} audit already Fix — skipping");
-                }
-                Err(e) => {
-                    return Err(HsmError::BackendError(format!(
-                        "set_command_audit_option({cmd:?}): {e}"
-                    )))
-                }
-            }
-        }
-
-        tracing::info!(
-            "YubiHSM bootstrap: fixed audit for {} commands",
-            FIXED_AUDIT_COMMANDS.len()
-        );
-
-        // 2c. Drain the bootstrap audit entries to leave a clean baseline.
-        let post_log = client
-            .get_log_entries()
-            .map_err(|e| HsmError::BackendError(format!("get_log_entries (post-drain): {e}")))?;
-        if let Some(last) = post_log.entries.last() {
-            client
-                .set_log_index(last.item)
-                .map_err(|e| HsmError::BackendError(format!("set_log_index (post-drain): {e}")))?;
-        }
-        tracing::info!(
-            "YubiHSM bootstrap: post-drained {} bootstrap log entries",
-            post_log.entries.len()
-        );
-
-        // 3. Delete the factory default auth key to lock down the device.
-        client
-            .delete_object(
-                DEFAULT_AUTH_KEY_ID,
-                yubihsm::object::Type::AuthenticationKey,
-            )
-            .map_err(|e| HsmError::BackendError(format!("delete default auth key: {e}")))?;
-
-        tracing::info!("YubiHSM bootstrap: deleted factory auth key {DEFAULT_AUTH_KEY_ID}");
-
-        // 4. Reconnect with the new credentials to the same device.
-        let client2 = usb::open(
-            *serial,
-            ANODIZE_AUTH_KEY_ID,
-            user_pin.expose_secret().as_bytes(),
-            true,
-        )
-        .map_err(|e| HsmError::BackendError(format!("YubiHSM reconnect ({serial}): {e}")))?;
-
+        let client = claim(*serial, user_pin)?;
         Ok(Box::new(YubiHsmSession {
-            client: client2,
+            client,
             serial: *serial,
         }))
+    }
+}
+
+// ── Taking a device into use ─────────────────────────────────────────────────
+
+/// Commands the device must log. Once fixed, it cannot be told to stop.
+const FIXED_AUDIT_COMMANDS: &[yubihsm::command::Code] = &[
+    yubihsm::command::Code::SignEcdsa,
+    yubihsm::command::Code::GenerateAsymmetricKey,
+    yubihsm::command::Code::GetPublicKey,
+    yubihsm::command::Code::PutAuthenticationKey,
+    yubihsm::command::Code::ChangeAuthenticationKey,
+    yubihsm::command::Code::DeleteObject,
+    yubihsm::command::Code::PutWrapKey,
+    yubihsm::command::Code::ExportWrapped,
+    yubihsm::command::Code::ImportWrapped,
+    yubihsm::command::Code::GetObjectInfo,
+    yubihsm::command::Code::GetLogEntries,
+    yubihsm::command::Code::SetOption,
+];
+
+/// How many entries the device's log holds.
+const LOG_CAPACITY: usize = 62;
+/// Free entries that are enough for any one ceremony.
+const LOG_ROOM: usize = 30;
+
+/// Take a factory-fresh device into use: lock it with `pin`, and have it log
+/// everything for good. Every device of a fleet goes through this, because each
+/// of them ends up with the same root key.
+fn claim(serial: yubihsm::device::SerialNumber, pin: &SecretString) -> Result<yubihsm::Client> {
+    // 1. Connect with factory-default credentials.
+    let client = usb::open(
+        serial,
+        DEFAULT_AUTH_KEY_ID,
+        DEFAULT_AUTH_PASSWORD.as_bytes(),
+        true,
+    )
+    .map_err(|e| HsmError::BackendError(format!("YubiHSM bootstrap connect ({serial}): {e}")))?;
+
+    // 1a. Empty the log before anything else.
+    //
+    // GetLogEntries and SetLogIndex are always allowed by the YubiHSM — they
+    // are explicitly exempt from Force Audit blocking even when the log is full.
+    // All other auditable commands (including PutAuthenticationKey below) are
+    // blocked when Force Audit = Fix AND the log is full.  A prior failed
+    // bootstrap may have left the device in exactly that state.
+    empty_log(serial, &client)?;
+
+    // 1b. Remove the anodize auth key if it already exists from a prior
+    //     partial bootstrap.  The factory key still works, so nobody has
+    //     finished taking this device into use.
+    //     Ignore ObjectNotFound — that is the expected case on a fresh device.
+    if let Err(e) = client.delete_object(
+        ANODIZE_AUTH_KEY_ID,
+        yubihsm::object::Type::AuthenticationKey,
+    ) {
+        let msg = e.to_string();
+        if !msg.contains("ObjectNotFound") && !msg.contains("object not found") {
+            return Err(HsmError::BackendError(format!(
+                "delete existing anodize auth key: {e}"
+            )));
+        }
+        tracing::debug!(
+            "YubiHSM bootstrap: anodize auth key {ANODIZE_AUTH_KEY_ID} not present (fresh device)"
+        );
+    } else {
+        tracing::info!(
+            "YubiHSM bootstrap: removed stale anodize auth key {ANODIZE_AUTH_KEY_ID} from partial bootstrap"
+        );
+    }
+
+    // 2. Create a new auth key (ID 2) derived from the SSS PIN.
+    //    This replaces the factory default for future sessions.
+    let auth_key =
+        yubihsm::authentication::Key::derive_from_password(pin.expose_secret().as_bytes());
+    client
+        .put_authentication_key(
+            ANODIZE_AUTH_KEY_ID,
+            yubihsm::object::Label::from_bytes(b"anodize-auth")
+                .map_err(|e| HsmError::BackendError(format!("label: {e}")))?,
+            yubihsm::Domain::all(),
+            yubihsm::Capability::all(),
+            yubihsm::Capability::all(), // delegated
+            yubihsm::authentication::Algorithm::default(),
+            auth_key,
+        )
+        .map_err(|e| HsmError::BackendError(format!("put_authentication_key: {e}")))?;
+    tracing::info!(%serial, "YubiHSM bootstrap: created auth key {ANODIZE_AUTH_KEY_ID}");
+
+    // 2a. Log everything from now on.
+    enforce_audit(&client)?;
+
+    // 2b. Drain the bootstrap audit entries to leave a clean baseline.
+    empty_log(serial, &client)?;
+
+    // 3. Delete the factory default auth key to lock down the device.
+    client
+        .delete_object(
+            DEFAULT_AUTH_KEY_ID,
+            yubihsm::object::Type::AuthenticationKey,
+        )
+        .map_err(|e| HsmError::BackendError(format!("delete default auth key: {e}")))?;
+    tracing::info!(%serial, "YubiHSM bootstrap: deleted factory auth key {DEFAULT_AUTH_KEY_ID}");
+
+    // 4. Reconnect with the new credentials to the same device.
+    usb::open(
+        serial,
+        ANODIZE_AUTH_KEY_ID,
+        pin.expose_secret().as_bytes(),
+        true,
+    )
+    .map_err(|e| HsmError::BackendError(format!("YubiHSM reconnect ({serial}): {e}")))
+}
+
+/// Make the device refuse to work when its log is full, and log every command
+/// that matters. Neither can be undone without a factory reset.
+///
+/// Needs an emptied log. Repeating it on a device that has the settings is
+/// harmless.
+fn enforce_audit(client: &yubihsm::Client) -> Result<()> {
+    use yubihsm::audit::AuditOption::Fix;
+    if audit_enforced(client) {
+        return Ok(());
+    }
+    // The firmware answers InvalidData to any change of an option that is at
+    // Fix, including to Fix again. That means "already done".
+    let accept = |result: std::result::Result<(), yubihsm::client::Error>, what: &str| match result
+    {
+        Ok(()) => Ok(()),
+        Err(ref e) if e.device_error() == Some(yubihsm::device::ErrorKind::InvalidData) => {
+            tracing::debug!("YubiHSM: {what} already at Fix");
+            Ok(())
+        }
+        Err(e) => Err(HsmError::BackendError(format!("cannot fix {what}: {e}"))),
+    };
+    accept(client.set_force_audit_option(Fix), "force audit")?;
+    for &cmd in FIXED_AUDIT_COMMANDS {
+        accept(
+            client.set_command_audit_option(cmd, Fix),
+            &format!("audit of {cmd:?}"),
+        )?;
+    }
+    tracing::info!(
+        "YubiHSM: force audit and the audit of {} commands are at Fix",
+        FIXED_AUDIT_COMMANDS.len()
+    );
+    Ok(())
+}
+
+/// Whether the device has all the settings of [`enforce_audit`]. If it does not
+/// say, assume that it has not.
+fn audit_enforced(client: &yubihsm::Client) -> bool {
+    use yubihsm::audit::AuditOption::Fix;
+    let (Ok(force), Ok(commands)) = (
+        client.get_force_audit_option(),
+        client.get_commands_audit_options(),
+    ) else {
+        return false;
+    };
+    force == Fix
+        && FIXED_AUDIT_COMMANDS.iter().all(|cmd| {
+            commands
+                .iter()
+                .any(|c| c.command_type() == *cmd && c.audit_option() == Fix)
+        })
+}
+
+/// Empty the device's log.
+fn empty_log(serial: yubihsm::device::SerialNumber, client: &yubihsm::Client) -> Result<()> {
+    let log = usb::read_log(serial, client)?;
+    if let Some(last) = log.entries.last() {
+        usb::free_log(serial, client, last.item)?;
+        tracing::info!(%serial, up_to = last.item, "YubiHSM: emptied the log of {} entries", log.entries.len());
+    }
+    Ok(())
+}
+
+/// Empty the log if the next operation might fill it, since the device then
+/// refuses to work. Otherwise leave it alone: disc validation compares it.
+///
+/// If this fails, the operation itself will tell whether there was room.
+fn make_room_in_log(serial: yubihsm::device::SerialNumber, client: &yubihsm::Client) {
+    let done = usb::read_log(serial, client).and_then(|log| {
+        if log.entries.len() + LOG_ROOM > LOG_CAPACITY {
+            tracing::warn!(%serial, "YubiHSM: the log is nearly full");
+            empty_log(serial, client)?;
+        }
+        Ok(())
+    });
+    if let Err(e) = done {
+        tracing::warn!(%serial, "YubiHSM: could not make room in the log: {e}");
     }
 }
 
@@ -364,6 +394,8 @@ impl Hsm for YubiHsmSession {
     fn find_key(&self, _label: &str) -> Result<KeyHandle> {
         // YubiHSM uses numeric object IDs, not string labels.
         // We use a well-known ID for the signing key.
+        // Every use of the key starts here, so this is where the log gets room.
+        make_room_in_log(self.serial, &self.client);
         self.client
             .get_object_info(SIGNING_KEY_ID, yubihsm::object::Type::AsymmetricKey)
             .map_err(|e| HsmError::KeyNotFound(format!("key {SIGNING_KEY_ID:#06x}: {e}")))?;
@@ -476,41 +508,11 @@ impl Hsm for YubiHsmSession {
     }
 
     fn get_audit_log(&self) -> Result<HsmAuditSnapshot> {
-        let log = self
-            .client
-            .get_log_entries()
-            .map_err(|e| HsmError::BackendError(format!("get_log_entries: {e}")))?;
-
-        let entries = log
-            .entries
-            .iter()
-            .map(|e| HsmAuditEntry {
-                item: e.item,
-                command: e.cmd as u8,
-                session_key: e.session_key,
-                target_key: e.target_key,
-                second_key: e.second_key,
-                result: match e.result.0 {
-                    yubihsm::response::Code::Success(_) => 0,
-                    _ => 0xff,
-                },
-                tick: e.tick,
-                digest: e.digest.0,
-            })
-            .collect();
-
-        Ok(HsmAuditSnapshot {
-            unlogged_boot_events: log.unlogged_boot_events,
-            unlogged_auth_events: log.unlogged_auth_events,
-            entries,
-        })
+        usb::read_log(self.serial, &self.client)
     }
 
     fn drain_audit_log(&self, up_to_seq: u16) -> Result<()> {
-        self.client
-            .set_log_index(up_to_seq)
-            .map_err(|e| HsmError::BackendError(format!("set_log_index: {e}")))?;
-        Ok(())
+        usb::free_log(self.serial, &self.client, up_to_seq)
     }
 
     fn change_pin(&mut self, _old_pin: &SecretString, new_pin: &SecretString) -> Result<()> {
@@ -520,11 +522,7 @@ impl Hsm for YubiHsmSession {
         // capability — only change-authentication-key.
 
         // Drain audit log before mutating — force-audit blocks ops when full.
-        if let Ok(log) = self.client.get_log_entries() {
-            if let Some(last) = log.entries.last() {
-                let _ = self.client.set_log_index(last.item);
-            }
-        }
+        let _ = empty_log(self.serial, &self.client);
 
         let new_key =
             yubihsm::authentication::Key::derive_from_password(new_pin.expose_secret().as_bytes());
@@ -560,7 +558,9 @@ impl YubiHsmBackupImpl {
 
     /// Open a client to a device, bootstrapping it first if it still has
     /// factory-default auth.  Returns a client authenticated with the
-    /// anodize auth key in all cases.
+    /// anodize auth key in all cases, on a device that enforces its audit log
+    /// and has room in it. Releases up to December 2026 set up spares without
+    /// that enforcement, so devices already in use get it here too.
     fn ensure_bootstrapped_and_open(
         serial_str: &str,
         pin: &SecretString,
@@ -576,66 +576,13 @@ impl YubiHsmBackupImpl {
             pin.expose_secret().as_bytes(),
             true,
         ) {
+            empty_log(serial, &client)?;
+            enforce_audit(&client)?;
             return Ok(client);
         }
 
         // Fall back to factory default auth — device needs bootstrapping.
-        let client = usb::open(
-            serial,
-            DEFAULT_AUTH_KEY_ID,
-            DEFAULT_AUTH_PASSWORD.as_bytes(),
-            true,
-        )
-        .map_err(|e| HsmError::BackendError(format!("connect to {serial_str}: {e}")))?;
-
-        // Install anodize auth key derived from PIN.
-        let auth_key =
-            yubihsm::authentication::Key::derive_from_password(pin.expose_secret().as_bytes());
-        client
-            .put_authentication_key(
-                ANODIZE_AUTH_KEY_ID,
-                yubihsm::object::Label::from_bytes(b"anodize-auth")
-                    .map_err(|e| HsmError::BackendError(format!("label: {e}")))?,
-                yubihsm::Domain::all(),
-                yubihsm::Capability::all(),
-                yubihsm::Capability::all(),
-                yubihsm::authentication::Algorithm::default(),
-                auth_key,
-            )
-            .map_err(|e| {
-                HsmError::BackendError(format!(
-                    "ensure_bootstrapped put_authentication_key on {serial_str}: {e}"
-                ))
-            })?;
-
-        tracing::info!(serial_str, "ensure_bootstrapped: created anodize auth key");
-
-        // Delete factory default auth key to lock down the device.
-        client
-            .delete_object(
-                DEFAULT_AUTH_KEY_ID,
-                yubihsm::object::Type::AuthenticationKey,
-            )
-            .map_err(|e| {
-                HsmError::BackendError(format!(
-                    "ensure_bootstrapped delete factory auth on {serial_str}: {e}"
-                ))
-            })?;
-
-        tracing::info!(serial_str, "ensure_bootstrapped: deleted factory auth key");
-
-        // Reconnect with anodize credentials (factory key is gone).
-        usb::open(
-            serial,
-            ANODIZE_AUTH_KEY_ID,
-            pin.expose_secret().as_bytes(),
-            true,
-        )
-        .map_err(|e| {
-            HsmError::BackendError(format!(
-                "ensure_bootstrapped reconnect to {serial_str}: {e}"
-            ))
-        })
+        claim(serial, pin)
     }
 }
 
@@ -683,6 +630,8 @@ impl HsmBackup for YubiHsmBackupImpl {
                             false,
                         ) {
                             Ok(client) => {
+                                // With a full log it would not answer below.
+                                make_room_in_log(serial, &client);
                                 let fw = match client.device_info() {
                                     Ok(info) => format!(
                                         "YubiHSM2 fw {}.{}.{}",
@@ -862,11 +811,7 @@ impl HsmBackup for YubiHsmBackupImpl {
         .map_err(|e| e.into_hsm(device_id, "cannot open YubiHSM"))?;
 
         // Drain audit log before mutating — force-audit blocks ops when full.
-        if let Ok(log) = client.get_log_entries() {
-            if let Some(last) = log.entries.last() {
-                let _ = client.set_log_index(last.item);
-            }
-        }
+        let _ = empty_log(serial, &client);
 
         // Atomic key rotation (same logic as YubiHsmSession::change_pin).
         let new_key =

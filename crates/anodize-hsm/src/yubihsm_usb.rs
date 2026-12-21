@@ -1,7 +1,7 @@
-//! The two things the YubiHSM backend needs from USB: which devices are
-//! plugged in, and an authenticated client for one of them.
+//! What the YubiHSM backend needs from USB: which devices are plugged in, an
+//! authenticated client for one of them, and the log it keeps.
 //!
-//! With the test-only `mockhsm` feature both are answered by a virtual bus of
+//! With the test-only `mockhsm` feature all of it is answered by a virtual bus of
 //! simulated devices, and the real USB bus is never touched. A test run can
 //! therefore not reach an HSM that happens to be plugged in.
 
@@ -63,23 +63,70 @@ pub(crate) fn open(
     Ok(yubihsm::Client::open(connector, credentials, reconnect)?)
 }
 
+/// The device's own log, oldest entry first.
+#[cfg(not(feature = "mockhsm"))]
+pub(crate) fn read_log(
+    _serial: SerialNumber,
+    client: &yubihsm::Client,
+) -> crate::Result<crate::HsmAuditSnapshot> {
+    let log = client
+        .get_log_entries()
+        .map_err(|e| HsmError::BackendError(format!("get_log_entries: {e}")))?;
+    Ok(crate::HsmAuditSnapshot {
+        unlogged_boot_events: log.unlogged_boot_events,
+        unlogged_auth_events: log.unlogged_auth_events,
+        entries: log
+            .entries
+            .iter()
+            .map(|e| crate::HsmAuditEntry {
+                item: e.item,
+                command: e.cmd as u8,
+                session_key: e.session_key,
+                target_key: e.target_key,
+                second_key: e.second_key,
+                result: match e.result.0 {
+                    yubihsm::response::Code::Success(_) => 0,
+                    _ => 0xff,
+                },
+                tick: e.tick,
+                digest: e.digest.0,
+            })
+            .collect(),
+    })
+}
+
+/// Let the device drop the log entries up to and including `item`.
+#[cfg(not(feature = "mockhsm"))]
+pub(crate) fn free_log(
+    _serial: SerialNumber,
+    client: &yubihsm::Client,
+    item: u16,
+) -> crate::Result<()> {
+    client
+        .set_log_index(item)
+        .map_err(|e| HsmError::BackendError(format!("set_log_index: {e}")))
+}
+
 #[cfg(feature = "mockhsm")]
-pub(crate) use mock::{open, serial_numbers};
+pub(crate) use mock::{free_log, open, read_log, serial_numbers};
 
 /// A virtual USB bus of simulated YubiHSM 2 devices, for tests.
 ///
 /// The simulation is the `yubihsm` crate's own. It refuses to compile without
 /// debug assertions, so it cannot end up in a release build. What it leaves
-/// out: its audit log is always empty, so force-audit never blocks anything,
-/// and it does not check capabilities or domains.
+/// out: it does not check capabilities or domains, and it keeps no log. The bus
+/// keeps one for it, with every login and what a test adds with [`Bus::log`].
+/// A full log never blocks anything.
 #[cfg(feature = "mockhsm")]
 pub mod mock {
     use std::sync::{Mutex, MutexGuard, PoisonError};
 
+    use yubihsm::command::Code;
     use yubihsm::device::SerialNumber;
     use yubihsm::object;
 
     use super::OpenError;
+    use crate::{HsmAuditEntry, HsmAuditSnapshot, HsmError};
 
     /// Auth key through which the bus looks into a device. The backend never
     /// uses this ID.
@@ -90,6 +137,24 @@ pub mod mock {
         serial: SerialNumber,
         connector: yubihsm::Connector,
         probe: yubihsm::Client,
+        log: Vec<HsmAuditEntry>,
+        last_item: u16,
+    }
+
+    impl Device {
+        fn log(&mut self, command: u8, session_key: u16, target_key: u16, ok: bool) {
+            self.last_item = self.last_item.wrapping_add(1);
+            self.log.push(HsmAuditEntry {
+                item: self.last_item,
+                command,
+                session_key,
+                target_key,
+                second_key: 0xffff,
+                result: if ok { 0 } else { 0xff },
+                tick: 0,
+                digest: [0; 16],
+            });
+        }
     }
 
     static BUS: Mutex<Vec<Device>> = Mutex::new(Vec::new());
@@ -142,6 +207,8 @@ pub mod mock {
                 serial: serial.parse().expect("a ten-digit serial"),
                 connector,
                 probe,
+                log: Vec::new(),
+                last_item: 0,
             });
         }
 
@@ -166,9 +233,31 @@ pub mod mock {
             id: object::Id,
             kind: object::Type,
         ) -> Option<object::Info> {
-            let devices = devices();
-            let device = devices.iter().find(|d| d.serial.to_string() == serial)?;
-            device.probe.get_object_info(id, kind).ok()
+            self.with(serial, |d| d.probe.get_object_info(id, kind).ok())
+        }
+
+        /// Talk to a plugged in device past the backend, with all capabilities.
+        pub fn client<T>(&self, serial: &str, f: impl FnOnce(&yubihsm::Client) -> T) -> T {
+            self.with(serial, |d| f(&d.probe))
+        }
+
+        /// Have the device log a command, as if somebody had sent it.
+        pub fn log(&self, serial: &str, command: yubihsm::command::Code, by: u16, target: u16) {
+            self.with(serial, |d| d.log(command as u8, by, target, true));
+        }
+
+        /// How many entries are in the device's log.
+        pub fn log_len(&self, serial: &str) -> usize {
+            self.with(serial, |d| d.log.len())
+        }
+
+        fn with<T>(&self, serial: &str, f: impl FnOnce(&mut Device) -> T) -> T {
+            let mut devices = devices();
+            let device = devices
+                .iter_mut()
+                .find(|d| d.serial.to_string() == serial)
+                .expect("plugged in");
+            f(device)
         }
     }
 
@@ -188,21 +277,51 @@ pub mod mock {
         password: &[u8],
         reconnect: bool,
     ) -> Result<yubihsm::Client, OpenError> {
+        let mut devices = devices();
+        let device = devices
+            .iter_mut()
+            .find(|d| d.serial == serial)
+            .ok_or_else(|| OpenError::Other("device not found".into()))?;
+        // The simulation panics when asked for an auth key it does not have.
+        const NO_KEY: u16 = 0xffff;
+        let known = device
+            .probe
+            .get_object_info(key_id, object::Type::AuthenticationKey);
+        device.log(Code::CreateSession as u8, NO_KEY, key_id, known.is_ok());
+        known.map_err(|e| OpenError::Other(format!("authentication key {key_id}: {e}")))?;
+        let credentials = yubihsm::Credentials::from_password(key_id, password);
+        let client = yubihsm::Client::open(device.connector.clone(), credentials, reconnect);
+        let done = client.is_ok();
+        device.log(Code::AuthenticateSession as u8, NO_KEY, key_id, done);
+        Ok(client?)
+    }
+
+    pub(crate) fn read_log(
+        serial: SerialNumber,
+        _client: &yubihsm::Client,
+    ) -> crate::Result<HsmAuditSnapshot> {
         let devices = devices();
         let device = devices
             .iter()
             .find(|d| d.serial == serial)
-            .ok_or_else(|| OpenError::Other("device not found".into()))?;
-        // The simulation panics when asked for an auth key it does not have.
-        device
-            .probe
-            .get_object_info(key_id, object::Type::AuthenticationKey)
-            .map_err(|e| OpenError::Other(format!("authentication key {key_id}: {e}")))?;
-        let credentials = yubihsm::Credentials::from_password(key_id, password);
-        Ok(yubihsm::Client::open(
-            device.connector.clone(),
-            credentials,
-            reconnect,
-        )?)
+            .ok_or_else(|| HsmError::BackendError("device not found".into()))?;
+        Ok(HsmAuditSnapshot {
+            unlogged_boot_events: 0,
+            unlogged_auth_events: 0,
+            entries: device.log.clone(),
+        })
+    }
+
+    pub(crate) fn free_log(
+        serial: SerialNumber,
+        _client: &yubihsm::Client,
+        item: u16,
+    ) -> crate::Result<()> {
+        if let Some(device) = devices().iter_mut().find(|d| d.serial == serial) {
+            device.log.retain(|e| e.item > item);
+            // The device logs this command as well.
+            device.log(Code::SetLogIndex as u8, 2, 0xffff, true);
+        }
+        Ok(())
     }
 }

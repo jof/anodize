@@ -53,7 +53,7 @@ Removed devices are kept in the fleet array for the audit trail. `HsmFleet::acti
 ### Enrollment
 
 - **Primary device**: enrolled during `InitRoot` → `bootstrap()`.
-- **Backup devices**: enrolled during `KeyBackup`. The backup operation bootstraps the target device if it still has factory-default auth, then pairs and imports the signing key.
+- **Backup devices**: enrolled during `KeyBackup`. The backup operation bootstraps the target device if it still has factory-default auth, then pairs and imports the signing key. Bootstrapping is the same as for the primary, including the forced audit log. A YubiHSM that an earlier release set up as a spare gets that setting the next time it takes part in a KeyBackup.
 
 ---
 

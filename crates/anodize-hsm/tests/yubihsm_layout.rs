@@ -218,3 +218,96 @@ fn fleet_login_goes_on_after_a_refusal() {
     assert_eq!(login("b").unwrap().0, B);
     assert!(matches!(login("c"), Err(HsmError::PinRejected(_))));
 }
+
+/// Every device in a fleet has the same root key, so each of them has to keep
+/// the same record of its use, and nobody may be able to turn that off.
+#[test]
+fn a_spare_enforces_its_log_like_the_first_device() {
+    use yubihsm::audit::AuditOption::{Fix, On};
+    use yubihsm::command::Code;
+    let bus = bus(&[A, B]);
+    let backend = create_backend(Yubihsm).unwrap();
+    let backup = create_backup(Yubihsm).unwrap();
+    let secret = pin("secret");
+    let options = |serial| {
+        bus.client(serial, |c| {
+            let commands = c.get_commands_audit_options().unwrap();
+            (c.get_force_audit_option().unwrap(), commands)
+        })
+    };
+    let fresh = options(B);
+    let session = backend.bootstrap(0, &pin(""), &secret, "x").unwrap();
+    drop(session);
+    let (force, commands) = options(A);
+    assert_eq!(force, Fix);
+    let level = |code| {
+        let found = commands.iter().find(|c| c.command_type() == code);
+        found.unwrap().audit_option()
+    };
+    for code in [
+        Code::SignEcdsa,
+        Code::ExportWrapped,
+        Code::PutAuthenticationKey,
+        Code::ChangeAuthenticationKey,
+        Code::SetOption,
+    ] {
+        assert_eq!(level(code), Fix, "{code:?}");
+    }
+    assert_eq!(level(Code::CreateSession), On);
+
+    assert_ne!(options(B), options(A));
+    backup.pair_devices(A, B, &secret).unwrap();
+    assert_eq!(options(B), options(A));
+
+    // A spare from an earlier release has our key, but not these settings.
+    bus.client(B, |c| {
+        c.set_force_audit_option(fresh.0).unwrap();
+        for command in &fresh.1 {
+            c.set_command_audit_option(command.command_type(), command.audit_option())
+                .unwrap();
+        }
+    });
+    assert_ne!(options(B), options(A));
+    backup.pair_devices(A, B, &secret).unwrap();
+    assert_eq!(options(B), options(A));
+}
+
+/// A device that enforces its log stops working when the log is full.
+#[test]
+fn a_full_log_is_emptied_before_the_device_is_used() {
+    use yubihsm::command::Code::Echo;
+    let bus = bus(&[A, B]);
+    let backend = create_backend(Yubihsm).unwrap();
+    let backup = create_backup(Yubihsm).unwrap();
+    let secret = pin("secret");
+    let mut hsm = backend.bootstrap(0, &pin(""), &secret, "x").unwrap();
+    hsm.generate_keypair("root-key", KeySpec::EcdsaP384)
+        .unwrap();
+    backup.pair_devices(A, B, &secret).unwrap();
+    let fill = |n| {
+        for serial in [A, B] {
+            for _ in 0..n {
+                bus.log(serial, Echo, 2, 0xffff);
+            }
+        }
+    };
+
+    // While there is room, the log stays: disc validation wants to see it.
+    fill(20);
+    let before = bus.log_len(A);
+    hsm.find_key("root-key").unwrap();
+    assert_eq!(bus.log_len(A), before);
+
+    fill(40);
+    hsm.find_key("root-key").unwrap();
+    assert!(bus.log_len(A) < 5);
+
+    fill(60);
+    backup.backup_key(A, B, &secret, "").unwrap();
+    assert!(bus.log_len(A) < 5 && bus.log_len(B) < 5);
+
+    fill(60);
+    let targets = backup.enumerate_backup_targets(Some(&secret)).unwrap();
+    assert!(targets.iter().all(|t| t.has_signing_key));
+    assert!(bus.log_len(A) < 5 && bus.log_len(B) < 5);
+}

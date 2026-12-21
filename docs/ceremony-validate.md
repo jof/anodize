@@ -123,13 +123,19 @@ $ anodize-validate --staging /mnt/ceremony-disc
 
 ## HSM Audit Log Hardening
 
-During bootstrap (`YubiHsmBackend::bootstrap()`), the following audit
-configuration is applied:
+Every device gets the following audit configuration when it is taken into use,
+the first one during InitRoot and spares during Key Backup. Key Backup also
+applies it to devices that are already in use, because releases up to December
+2026 set up spares without it. The first two settings cannot be undone without a
+factory reset.
 
 1. **Force Audit = Fix** — the HSM will halt rather than silently drop log
    entries when the ring buffer fills.
 2. **Per-command audit = Fix** — all ceremony-critical commands
    (`SignEcdsa`, `GenerateAsymmetricKey`, `ExportWrapped`, `ImportWrapped`,
-   `PutWrapKey`, `ChangeAuthenticationKey`) are permanently set to audit.
+   `PutWrapKey`, `ChangeAuthenticationKey`, …) are permanently set to audit.
 3. **Initial log drain** — the bootstrap log entries are drained so the first
    ceremony operation starts with a clean sequence.
+
+A device with a full log (62 entries) refuses to work, so a ceremony empties it
+before using the key if fewer than 30 entries are free.
