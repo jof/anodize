@@ -593,7 +593,7 @@ impl<'a> DiscArchive<'a> {
 
         let (tx, rx) = mpsc::channel();
         media::write_session(&dev, &self.prior_sessions, session.clone(), false, tx);
-        let mut verify_failed_msg: Option<String> = None;
+        let mut verify_failed: Option<(String, u16)> = None;
         loop {
             match rx.recv() {
                 Ok(BurnProgress::Step(s)) => {
@@ -605,8 +605,11 @@ impl<'a> DiscArchive<'a> {
                         log: burn_log.clone(),
                     });
                 }
-                Ok(BurnProgress::VerifyFailed(msg)) => {
-                    verify_failed_msg = Some(msg);
+                Ok(BurnProgress::VerifyFailed {
+                    reason,
+                    expected_sessions,
+                }) => {
+                    verify_failed = Some((reason, expected_sessions));
                     break;
                 }
                 Ok(BurnProgress::Done(Ok(()))) => break,
@@ -620,8 +623,7 @@ impl<'a> DiscArchive<'a> {
         // If initial verification failed, offer the operator unlimited retries.
         // The write+sync+close succeeded — the data is physically on the disc.
         // Only the DMA/TOC readback hasn't confirmed yet, which is recoverable.
-        if let Some(msg) = verify_failed_msg {
-            let expected = (self.prior_sessions.len() + 1) as u16;
+        if let Some((msg, expected)) = verify_failed {
             loop {
                 let resp = self.bridge.ask(Prompt::Confirm {
                     title: "Post-burn verification failed".into(),

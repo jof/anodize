@@ -235,7 +235,9 @@ impl Drive {
     }
 
     pub fn insert(&self, disc: Disc) {
-        let old = self.state().disc.replace(disc);
+        let mut st = self.state();
+        st.stale_sessions = None;
+        let old = st.disc.replace(disc);
         assert!(old.is_none(), "drive already holds a disc");
     }
 
@@ -480,7 +482,9 @@ mod tests {
             match m {
                 BurnProgress::Step(_) => {}
                 BurnProgress::Done(r) => return r.map_err(|e| format!("{e:#}")),
-                BurnProgress::VerifyFailed(e) => return Err(format!("verify: {e}")),
+                BurnProgress::VerifyFailed { reason, .. } => {
+                    return Err(format!("verify: {reason}"))
+                }
             }
         }
         Err("no terminal message".into())

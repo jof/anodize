@@ -29,8 +29,12 @@ pub enum BurnProgress {
     Done(Result<()>),
     /// The write+sync+close succeeded but post-burn verification failed.
     /// The data is physically on the disc; only the DMA/TOC readback didn't
-    /// confirm. The caller should offer the operator a retry.
-    VerifyFailed(String),
+    /// confirm. The caller should offer the operator a retry through
+    /// [`verify_burn_standalone`] with the same `expected_sessions`.
+    VerifyFailed {
+        reason: String,
+        expected_sessions: u16,
+    },
 }
 
 use anyhow::{Context, Result};
@@ -373,8 +377,16 @@ pub fn write_session(
             Ok(WriteOutcome::Verified) => {
                 progress.send(BurnProgress::Done(Ok(()))).ok();
             }
-            Ok(WriteOutcome::VerifyFailed(msg)) => {
-                progress.send(BurnProgress::VerifyFailed(msg)).ok();
+            Ok(WriteOutcome::VerifyFailed {
+                reason,
+                expected_sessions,
+            }) => {
+                progress
+                    .send(BurnProgress::VerifyFailed {
+                        reason,
+                        expected_sessions,
+                    })
+                    .ok();
             }
             Err(e) => {
                 progress.send(BurnProgress::Done(Err(e))).ok();
@@ -388,7 +400,10 @@ pub fn write_session(
 /// on disc but the DMA/TOC readback hasn't caught up).
 enum WriteOutcome {
     Verified,
-    VerifyFailed(String),
+    VerifyFailed {
+        reason: String,
+        expected_sessions: u16,
+    },
 }
 
 /// Send a progress step, ignoring send failures (receiver may have dropped).
@@ -660,7 +675,10 @@ fn write_session_inner(
         Err(e) => {
             let msg = format!("{e:#}");
             tracing::warn!("write_session_inner: initial verification failed: {msg}");
-            Ok(WriteOutcome::VerifyFailed(msg))
+            Ok(WriteOutcome::VerifyFailed {
+                reason: msg,
+                expected_sessions,
+            })
         }
     }
 }

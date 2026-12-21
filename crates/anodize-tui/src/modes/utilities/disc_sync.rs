@@ -127,16 +127,10 @@ impl DiscSyncState {
                 ));
             }
             (Some(_), None) => {
-                return Err(
-                    "Backup disc has no AUDIT.LOG in its first session — cannot verify genesis"
-                        .into(),
-                );
+                return Err("Backup disc has no AUDIT.LOG — cannot verify genesis".into());
             }
             (None, _) => {
-                return Err(
-                    "Master disc has no AUDIT.LOG in its first session — cannot verify genesis"
-                        .into(),
-                );
+                return Err("Master disc has no AUDIT.LOG — cannot verify genesis".into());
             }
             _ => {}
         }
@@ -248,7 +242,7 @@ impl DiscSyncState {
                     self.scroll = 0;
                 }
             }
-            Ok(BurnProgress::VerifyFailed(msg)) => {
+            Ok(BurnProgress::VerifyFailed { reason: msg, .. }) => {
                 // Treat as success for disc-sync — the write itself completed.
                 tracing::warn!(
                     "disc-sync track {}/{}: verification warning: {msg}",
@@ -494,11 +488,12 @@ pub enum SyncAction {
 
 // ── Helpers ─────────────────────────────────────────────────────────────────
 
-/// Extract the genesis hash (prev_hash of first audit record) from the first
-/// session's AUDIT.LOG.
+/// Extract the genesis hash (prev_hash of first audit record) from the oldest
+/// AUDIT.LOG. The landing pad session has none.
 fn extract_genesis_hash(sessions: &[SessionEntry]) -> Option<String> {
-    let first = sessions.first()?;
-    let audit_file = first.files.iter().find(|f| f.name == "AUDIT.LOG")?;
+    let audit_file = sessions
+        .iter()
+        .find_map(|s| s.files.iter().find(|f| f.name == "AUDIT.LOG"))?;
     let content = String::from_utf8_lossy(&audit_file.data);
     let first_line = content.lines().next()?;
     let record: anodize_audit::Record = serde_json::from_str(first_line).ok()?;

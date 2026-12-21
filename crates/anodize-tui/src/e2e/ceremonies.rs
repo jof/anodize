@@ -324,6 +324,57 @@ fn migrate_copies_everything_and_the_ca_carries_on() {
 }
 
 #[test]
+fn slow_verification_after_migration_can_be_retried() {
+    let Some((mut rig, _)) = with_root() else {
+        return;
+    };
+    rig.on("Select Operation", '6');
+    rig.on("Disc Migration", '1');
+    rig.wait("Swap Disc");
+    rig.drive.eject();
+    rig.drive.insert(Disc::blank(PROFILE_BD_R));
+    rig.drive.set_faults(Faults {
+        stale_disc_info: 4,
+        ..Default::default()
+    });
+    rig.press('1');
+    rig.on("Post-burn verification failed", '1');
+    rig.wait("Disc migrated");
+}
+
+#[test]
+fn disc_sync_brings_a_paired_backup_up_to_date() {
+    let Some((mut rig, cards)) = with_root() else {
+        return;
+    };
+    let backup = rig.drive.disc();
+    put_csr(&rig);
+    rig.sign_csr(&cards[..2]);
+    rig.back_to_menu();
+
+    rig.key(KeyCode::F(3));
+    rig.wait("Utilities");
+    rig.press('5');
+    rig.on("Insert the master disc", '1');
+    rig.wait("Insert a backup disc");
+    let master = rig.drive.eject();
+    rig.drive.insert(backup);
+    rig.press('1');
+    rig.wait("Will write 2 new track(s)");
+    rig.key(KeyCode::Enter);
+    rig.wait("Sync complete");
+    assert_eq!(rig.drive.disc().tracks.len(), master.tracks.len());
+    assert_disc_sound(&rig);
+    assert!(rig
+        .sessions()
+        .last()
+        .unwrap()
+        .files
+        .iter()
+        .any(|f| f.name == "OPS.CRT"));
+}
+
+#[test]
 fn foreign_disc_is_refused_and_left_alone() {
     let Some(mut rig) = Rig::new() else { return };
     let image = crate::media::iso9660::build_iso(

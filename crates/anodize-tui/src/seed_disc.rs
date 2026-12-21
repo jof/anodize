@@ -6,6 +6,7 @@
 //! Usage:
 //!   anodize-seed-disc [--device /dev/sr0]
 
+#[allow(dead_code)]
 mod media;
 
 use std::path::PathBuf;
@@ -75,7 +76,7 @@ fn main() -> anyhow::Result<()> {
                 eprintln!("Done — session written, disc NOT finalized.");
                 return Ok(());
             }
-            BurnProgress::VerifyFailed(msg) => {
+            BurnProgress::VerifyFailed { reason: msg, .. } => {
                 eprintln!("WARNING: post-burn verification failed: {msg}");
                 eprintln!("The write itself succeeded. The disc may need time to settle.");
                 return Ok(());

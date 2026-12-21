@@ -24,7 +24,7 @@ use crate::media::{scan_disc, SessionEntry};
 
 /// How long a test waits for something to appear before giving up. Generous:
 /// it only elapses on failure.
-const PATIENCE: Duration = Duration::from_secs(20);
+const PATIENCE: Duration = Duration::from_secs(8);
 
 /// The words of one share, as copied off the screen by its custodian.
 pub type Card = Vec<String>;
