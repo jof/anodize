@@ -27,7 +27,8 @@ pub enum Prompt {
     /// Scrollable read-only review; expects [`Response::Confirm`] (never aborts).
     Review { title: String, body: Vec<String> },
     /// Collect threshold SSS shares; expects [`Response::Shares`].
-    CollectShares { sss: SssMetadata },
+    /// Without `on_record`, `sss` has no commitments to check them against.
+    CollectShares { sss: SssMetadata, on_record: bool },
     /// Collect a line of free text; expects [`Response::Text`].
     TextInput { title: String, label: String },
     /// Re-confirm the system clock; expects [`Response::Ack`] or `Abort`.

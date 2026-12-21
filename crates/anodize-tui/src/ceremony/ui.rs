@@ -435,6 +435,7 @@ mod tests {
                 pin_verify_hash: String::new(),
                 share_commitments: vec![],
             },
+            on_record: true,
         });
         render_one(&Prompt::Burning {
             what: "20260101-record".into(),

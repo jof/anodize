@@ -180,6 +180,19 @@ impl<'a> ChannelOperator<'a> {
     pub fn new(bridge: &'a Bridge) -> Self {
         Self { bridge }
     }
+
+    fn collect_shares(
+        &self,
+        sss: &SssMetadata,
+        on_record: bool,
+    ) -> Result<Vec<anodize_sss::Share>, Abort> {
+        let sss = sss.clone();
+        match self.bridge.ask(Prompt::CollectShares { sss, on_record })? {
+            Response::Shares(shares) => Ok(shares),
+            Response::Abort => Err(Abort::new("quorum aborted")),
+            _ => Err(Abort::new("unexpected response to CollectShares")),
+        }
+    }
 }
 
 impl Operator for ChannelOperator<'_> {
@@ -207,14 +220,14 @@ impl Operator for ChannelOperator<'_> {
     }
 
     fn collect_quorum(&mut self, sss: &SssMetadata) -> Result<Pin, Abort> {
-        match self
-            .bridge
-            .ask(Prompt::CollectShares { sss: sss.clone() })?
-        {
-            Response::Shares(shares) => reconstruct_pin(sss, &shares),
-            Response::Abort => Err(Abort::new("quorum aborted")),
-            _ => Err(Abort::new("unexpected response to CollectShares")),
-        }
+        reconstruct_pin(sss, &self.collect_shares(sss, true)?)
+    }
+
+    fn collect_unrecorded_shares(
+        &mut self,
+        sss: &SssMetadata,
+    ) -> Result<Vec<anodize_sss::Share>, Abort> {
+        self.collect_shares(sss, false)
     }
 
     fn reconfirm_clock(&mut self) -> Result<Timestamp, Abort> {

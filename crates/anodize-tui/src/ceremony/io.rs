@@ -515,6 +515,16 @@ pub trait Operator {
     /// Collect threshold SSS shares, reconstruct + verify the PIN, return it.
     fn collect_quorum(&mut self, sss: &SssMetadata) -> Result<Pin, Abort>;
 
+    /// Collect threshold shares that the disc knows nothing about. Only their
+    /// checksums are verified, so the caller has to find out whether they open
+    /// the HSM. `sss` needs no commitments.
+    fn collect_unrecorded_shares(
+        &mut self,
+        _sss: &SssMetadata,
+    ) -> Result<Vec<anodize_sss::Share>, Abort> {
+        Err(Abort::new("collect_unrecorded_shares not supported"))
+    }
+
     /// Re-confirm the system clock immediately before a signing operation.
     fn reconfirm_clock(&mut self) -> Result<Timestamp, Abort>;
 

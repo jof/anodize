@@ -546,8 +546,10 @@ impl CeremonyRun {
                 si.verify_all = true;
                 share_input = Some(si);
             }
-            Prompt::CollectShares { sss } if share_input.is_none() => {
-                share_input = Some(ShareInput::new(sss.clone(), 32));
+            Prompt::CollectShares { sss, on_record } if share_input.is_none() => {
+                let mut si = ShareInput::new(sss.clone(), 32);
+                si.on_record = *on_record;
+                share_input = Some(si);
             }
             _ => {}
         }
@@ -624,8 +626,10 @@ impl CeremonyRun {
                     self.share_input = Some(si);
                 }
                 // Always start empty: a script may ask for two different quorums.
-                Prompt::CollectShares { sss } => {
-                    self.share_input = Some(ShareInput::new(sss.clone(), 32));
+                Prompt::CollectShares { sss, on_record } => {
+                    let mut si = ShareInput::new(sss.clone(), 32);
+                    si.on_record = *on_record;
+                    self.share_input = Some(si);
                 }
                 _ => {}
             }

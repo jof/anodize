@@ -116,6 +116,20 @@ If an HSM is lost or broken, it can be removed from the fleet at this point, as 
 
 If this ceremony is interrupted too, run it again.
 
+### A Re-key that the disc knows nothing about
+
+Releases up to June 2026 changed the PIN first and wrote the disc last. If that write failed, the disc accepts only the old shares and the HSM only the new ones. v0.1.0 did not even record that a Re-key was started, so the program cannot detect this. It shows as an HSM that refuses the PIN of the old shares.
+
+The new cards still hold the PIN. Select Re-key, then **[2] Recover**, with:
+
+- a quorum of the new cards, all from the same Re-key,
+- the names of all new custodians, in the order of the share numbers on their cards, and the threshold,
+- at least one HSM of the fleet.
+
+The disc cannot check these shares, so the HSM has to: nothing is written unless one accepts the PIN. A quorum determines every other share, so the commitments of all custodians can be written, also of those who are not there. They go to disc as `pending_sss`, and no HSM is changed. From there on it is an unfinished Re-key: select Re-key again to finish or undo it.
+
+Names that are spelled differently than in the lost Re-key do no harm. They are what the disc will show from then on.
+
 This eliminates the risk that former custodians could reconstruct the original PIN after losing custodianship.
 
 ---

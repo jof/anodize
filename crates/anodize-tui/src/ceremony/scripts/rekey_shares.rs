@@ -3,7 +3,8 @@
 //! Rotate the HSM PIN and redistribute Shamir shares to (potentially new)
 //! custodians. The old quorum authenticates with the current PIN, then:
 //!
-//! 1. confirm the rekey intent,
+//! 1. choose: start a Re-key, or recover from one that the disc has no trace of
+//!    (see [`recover_rekey`](super::recover_rekey::recover_rekey)),
 //! 2. commit the intent WAL to disc,
 //! 3. collect old quorum to reconstruct the current PIN,
 //! 4. re-confirm the clock,
@@ -27,6 +28,7 @@ use std::collections::BTreeMap;
 use anodize_config::state::{Custodian, SssMetadata};
 use secrecy::SecretString;
 
+use super::recover_rekey::{recover_rekey, LOST_REKEY_HINT};
 use crate::ceremony::io::*;
 
 /// Free sessions a Re-key asks for: intent, new shares and record, plus the two
@@ -45,10 +47,9 @@ pub fn rekey_shares(
     arc: &mut dyn Archive,
 ) -> Result<Outcome, Abort> {
     let sss = &env.sss;
-    arc.require_room(SESSIONS_NEEDED)?;
 
     // 1. Confirm
-    op.confirm(
+    let choice = op.choose(
         "Re-key Shares",
         &[
             format!(
@@ -64,7 +65,22 @@ pub fn rekey_shares(
             String::new(),
             "Keep the old shares until this ceremony says it is complete.".into(),
         ],
+        &[
+            Choice {
+                key: '1',
+                label: "Start the Re-key".into(),
+            },
+            Choice {
+                key: '2',
+                label: "Recover: an earlier Re-key failed, and the HSM refuses the old shares"
+                    .into(),
+            },
+        ],
     )?;
+    if choice == 1 {
+        return recover_rekey(sss, op, vault, arc);
+    }
+    arc.require_room(SESSIONS_NEEDED)?;
 
     // 2. Commit intent WAL
     let intent = arc.commit_intent(IntentEvent {
@@ -86,11 +102,11 @@ pub fn rekey_shares(
     for (id, check) in vault.check_pin(&old_pin)? {
         let why = match check {
             PinCheck::Accepted => continue,
-            PinCheck::Rejected => "does not accept the current PIN".into(),
-            PinCheck::Unavailable(e) => format!("cannot be used: {e}"),
+            PinCheck::Rejected => format!("does not accept the current PIN. {LOST_REKEY_HINT}"),
+            PinCheck::Unavailable(e) => format!("cannot be used: {e}."),
         };
         return Err(Abort::new(format!(
-            "HSM {id} {why}. A Re-key needs every HSM of the fleet. Nothing was changed."
+            "A Re-key needs every HSM of the fleet, and nothing was changed: HSM {id} {why}"
         )));
     }
 
@@ -524,7 +540,7 @@ pub(crate) mod tests {
         // Verify effect ordering via transcript.
         let t = &op.transcript;
         let has = |s: &str| t.iter().position(|e| e == s);
-        let confirm_pos = has("confirm").expect("confirm");
+        let confirm_pos = has("choose").expect("choose");
         let quorum_pos = has("collect_quorum").expect("collect_quorum");
         let clock_pos = has("reconfirm_clock").expect("reconfirm_clock");
         let setup_pos = has("setup_custodians").expect("setup_custodians");
@@ -546,7 +562,7 @@ pub(crate) mod tests {
     fn abort_at_confirm_touches_nothing() {
         let env = sample_env();
         let mut op = FakeOperator::new();
-        op.abort_at = Some("confirm");
+        op.abort_at = Some("choose");
         let mut vault = Fleet::new(&[("A", OLD)]);
         let mut arc = FakeArchive::new();
 

@@ -59,6 +59,9 @@ pub struct ShareInput {
     pub last_result: Option<ShareVerifyResult>,
     /// SSS metadata from STATE.JSON (custodian roster + commitments).
     pub sss_meta: SssMetadata,
+    /// False for shares whose commitments the disc does not have. They are
+    /// accepted on their checksum alone.
+    pub on_record: bool,
     /// All words collected; awaiting explicit Enter to submit.
     pending_submit: bool,
     /// Last submit had an error; words preserved for editing.
@@ -83,6 +86,7 @@ impl ShareInput {
             secret_len,
             last_result: None,
             sss_meta,
+            on_record: true,
             pending_submit: false,
             has_error: false,
             checksum_valid: None,
@@ -281,7 +285,7 @@ impl ShareInput {
             .cloned()
             .unwrap_or_default();
 
-        if commitment_hex != expected {
+        if self.on_record && commitment_hex != expected {
             self.last_result = Some(ShareVerifyResult::CommitmentFailed {
                 custodian_name: custodian.name.clone(),
                 index: share.index,

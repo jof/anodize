@@ -318,3 +318,105 @@ fn softhsm_rekey_can_be_finished() {
     rig.back_to_menu();
     assert_settled(&mut rig, 2, &new);
 }
+
+// ── Locked out by a release that changed the PIN first ───────────────────────
+
+/// The new cards, any two of which open the HSMs in `changed`. As a Re-key of
+/// those releases left it, the disc knows nothing about them.
+fn locked_out(old: &[Card], changed: &[&str]) -> Vec<Card> {
+    let pin: [u8; 32] = std::array::from_fn(|i| i as u8 ^ 0xA5);
+    let new: Vec<Card> = anodize_sss::split(&pin, 2, 3)
+        .unwrap()
+        .iter()
+        .map(|s| s.to_words().split('-').map(String::from).collect())
+        .collect();
+    for serial in changed {
+        create_backup(Yubihsm)
+            .unwrap()
+            .change_pin_on_device(serial, &pin_of(old), &pin_of(&new[..2]))
+            .unwrap();
+    }
+    new
+}
+
+/// From the operation menu: put the shares of Dan, Erin and Frank on record.
+#[track_caller]
+fn recover(rig: &mut Rig, quorum: &[Card], threshold: usize) {
+    rig.on("Select Operation", '5');
+    rig.on("Re-key Shares", '2');
+    rig.on("Recover a Lost Re-key", '1');
+    rig.enter_custodians(&["Dan", "Erin", "Frank"], threshold);
+    rig.enter_shares(quorum);
+}
+
+/// Bug 009: neither set of cards opens the CA. The new ones are put on record,
+/// and then it is a Re-key like any other that has to be finished.
+#[test]
+fn a_ca_locked_out_by_an_old_rekey_is_recovered() {
+    let (mut rig, old) = with_two_hsms();
+    let new = locked_out(&old, &[PRIMARY, SPARE]);
+
+    // The way out is where the operator will look for it.
+    rig.on("Select Operation", '4');
+    rig.on("Sign and write CRL", '1');
+    rig.unlock(&old);
+    let reason = rig.back_from_abort();
+    assert!(reason.contains("then Recover [2]"), "{reason}");
+    rig.on("Select Operation", '5');
+    rig.on("Re-key Shares", '1');
+    rig.unlock(&old);
+    let reason = rig.back_from_abort();
+    assert!(reason.contains("then Recover [2]"), "{reason}");
+
+    // Any two of the three cards will do.
+    recover(&mut rig, &[new[2].clone(), new[0].clone()], 2);
+    rig.wait("The shares of generation 2 are on the disc");
+    rig.back_to_menu();
+    assert!(rig.screen().contains("UNFINISHED RE-KEY"));
+
+    // Now the disc can check the cards, including the one not entered so far.
+    rig.on("Select Operation", '5');
+    rig.on("Unfinished Re-key", '1');
+    rig.enter_shares(&new[1..]);
+    rig.wait("Re-key to generation 2 finished");
+    rig.back_to_menu();
+    assert_settled(&mut rig, 2, &new[..2]);
+}
+
+/// The old Re-key only got as far as the first HSM.
+#[test]
+fn hsms_that_an_old_rekey_left_apart_are_brought_together() {
+    for (key, keep, generation) in [('1', "new", 2), ('2', "old", 1)] {
+        let (mut rig, old) = with_two_hsms();
+        let new = locked_out(&old, &[PRIMARY]);
+        recover(&mut rig, &new[..2], 2);
+        rig.wait("are on the disc");
+        rig.back_to_menu();
+        rig.on("Select Operation", '5');
+        rig.on("Unfinished Re-key", key);
+        let (keep, other) = match keep {
+            "new" => (&new[..2], &old[..]),
+            _ => (&old[..], &new[..2]),
+        };
+        rig.enter_shares(keep);
+        rig.wait(if key == '1' { "(Gen 1)" } else { "(Gen 2)" });
+        rig.enter_shares(other);
+        rig.wait(if key == '1' { "finished" } else { "undone" });
+        assert!(opens(PRIMARY, keep) && opens(SPARE, keep));
+        rig.back_to_menu();
+        assert_settled(&mut rig, generation, keep);
+    }
+}
+
+/// Cards that do not open an HSM never reach the disc.
+#[test]
+fn recovery_refuses_shares_that_open_no_hsm() {
+    let (mut rig, old) = with_two_hsms();
+    let new = locked_out(&old, &[]);
+    let sessions = rig.sessions().len();
+    recover(&mut rig, &new[..2], 2);
+    let reason = rig.back_from_abort();
+    assert!(reason.contains("These shares open no HSM"), "{reason}");
+    assert_eq!(rig.sessions().len(), sessions);
+    rig.issue_crl(&old);
+}

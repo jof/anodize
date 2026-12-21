@@ -27,6 +27,9 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   shares, and needs room for 5 sessions on the disc.
 - An HSM that was lost can be removed from the fleet while finishing or undoing
   a Re-key.
+- Re-key can recover a CA that an earlier release locked out: one whose HSM has
+  the PIN of the new shares while the disc only knows the old ones. Messages
+  about a refused PIN say so.
 - `anodize-recover` accepts both sets of shares while a Re-key is unfinished.
 - Setup stops at a disc whose newest session cannot be read. Going on without it
   needs a confirmation, which is recorded on the disc, and the next CRL skips

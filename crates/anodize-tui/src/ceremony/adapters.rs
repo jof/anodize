@@ -25,6 +25,7 @@ use super::io::{
     SignedCrl, SssChange, StateDelta, Timestamp, Vault,
 };
 use super::prompt::Prompt;
+use super::scripts::recover_rekey::LOST_REKEY_HINT;
 use crate::media::{self, BurnProgress, IsoFile, SessionEntry};
 use anodize_audit::{genesis_hash, AuditLog};
 use anodize_config::state::{SessionState, SssMetadata, STATE_FILENAME};
@@ -32,6 +33,14 @@ use anodize_hsm::{
     create_backend, create_inventory, open_session_any_recognized, HsmActor, HsmError,
     SlotTokenInfo,
 };
+
+fn login_failed(what: &str, e: HsmError) -> Abort {
+    let hint = match e {
+        HsmError::PinRejected(_) => format!(". {LOST_REKEY_HINT}"),
+        _ => String::new(),
+    };
+    Abort::new(format!("{what}: {e}{hint}"))
+}
 
 /// Real HSM-backed [`Vault`]. Holds just enough config to log in; the
 /// reconstructed PIN arrives via [`Vault::login`], having already been verified
@@ -112,14 +121,14 @@ impl Vault for HsmVault {
         let (device_id, hsm) = if self.fleet_ids.is_empty() {
             let hsm = backend
                 .open_session(&self.token_label, &pin)
-                .map_err(|e| Abort::new(format!("HSM open/login failed: {e}")))?;
+                .map_err(|e| login_failed("HSM open/login failed", e))?;
             (self.token_label.clone(), hsm)
         } else {
             let inventory = create_inventory(self.backend)
                 .map_err(|e| Abort::new(format!("HSM inventory: {e}")))?;
             let id_refs: Vec<&str> = self.fleet_ids.iter().map(String::as_str).collect();
             open_session_any_recognized(&*backend, &*inventory, &id_refs, &pin)
-                .map_err(|e| Abort::new(format!("Fleet login failed: {e}")))?
+                .map_err(|e| login_failed("Fleet login failed", e))?
         };
         tracing::info!(device_id = %device_id, "ceremony: authenticated to HSM");
 

@@ -293,6 +293,7 @@ pub(crate) mod tests {
 
     impl Operator for FakeOperator {
         fn choose(&mut self, _: &str, _: &[String], _: &[Choice]) -> Result<usize, Abort> {
+            self.should_abort("choose")?;
             self.transcript.push("choose".into());
             Ok(self.choose_index.unwrap_or(0))
         }

@@ -91,7 +91,7 @@ Full PIN rotation — the HSM credential is replaced, not merely re-split. See [
 - **Execute**: change the PIN on every fleet HSM and check the result.
 - **Export**: `STATE.JSON` with only the new share details to disc.
 
-If the last Re-key was interrupted, the same menu entry finishes or undoes it.
+If the last Re-key was interrupted, the same menu entry finishes or undoes it. It also recovers a CA that a Re-key of an earlier release locked out.
 
 ### MigrateDisc
 

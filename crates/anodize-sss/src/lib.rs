@@ -210,6 +210,24 @@ pub fn split(secret: &[u8], threshold: u8, total: u8) -> Result<Vec<Share>, SssE
 /// Reconstruct the secret from `threshold` or more shares using Lagrange
 /// interpolation at x = 0.
 pub fn reconstruct(shares: &[Share], threshold: u8) -> Result<Vec<u8>, SssError> {
+    interpolate(shares, threshold, 0)
+}
+
+/// The share number `index` of the split that `shares` are from. Any `threshold`
+/// of them determine all the others.
+pub fn derive_share(shares: &[Share], threshold: u8, index: u8) -> Result<Share, SssError> {
+    assert!(index != 0, "share numbers start at 1; 0 is the secret");
+    let data = interpolate(shares, threshold, index)?;
+    let checksum = crc8_compute(index, &data);
+    Ok(Share {
+        index,
+        data,
+        checksum,
+    })
+}
+
+/// Evaluate the polynomials that go through `shares` at `x`.
+fn interpolate(shares: &[Share], threshold: u8, x: u8) -> Result<Vec<u8>, SssError> {
     if shares.len() < threshold as usize {
         return Err(SssError::NotEnoughShares {
             threshold,
@@ -241,29 +259,26 @@ pub fn reconstruct(shares: &[Share], threshold: u8) -> Result<Vec<u8>, SssError>
     // Use exactly `threshold` shares
     let active = &shares[..threshold as usize];
 
-    let mut secret = vec![0u8; secret_len];
+    let mut values = vec![0u8; secret_len];
 
-    for (byte_idx, slot) in secret.iter_mut().enumerate() {
-        // Lagrange interpolation at x = 0
+    for (byte_idx, slot) in values.iter_mut().enumerate() {
         let mut value = 0u8;
 
         for (i, share_i) in active.iter().enumerate() {
             let x_i = share_i.index;
             let y_i = share_i.data[byte_idx];
 
-            // Compute Lagrange basis polynomial L_i(0)
-            // L_i(0) = prod_{j != i} (0 - x_j) / (x_i - x_j)
-            //        = prod_{j != i} x_j / (x_i - x_j)
-            //        (since subtraction = XOR = addition in GF(2^8))
+            // Compute Lagrange basis polynomial L_i(x)
+            // L_i(x) = prod_{j != i} (x - x_j) / (x_i - x_j)
+            // (subtraction = XOR = addition in GF(2^8), so at x = 0 the
+            // numerator is x_j)
             let mut basis = 1u8;
             for (j, share_j) in active.iter().enumerate() {
                 if i == j {
                     continue;
                 }
                 let x_j = share_j.index;
-                // numerator: x_j (since 0 - x_j = x_j in GF(256))
-                // denominator: x_i - x_j = x_i ^ x_j
-                basis = gf256::mul(basis, gf256::div(x_j, gf256::sub(x_i, x_j)));
+                basis = gf256::mul(basis, gf256::div(gf256::sub(x, x_j), gf256::sub(x_i, x_j)));
             }
 
             value = gf256::add(value, gf256::mul(y_i, basis));
@@ -272,7 +287,7 @@ pub fn reconstruct(shares: &[Share], threshold: u8) -> Result<Vec<u8>, SssError>
         *slot = value;
     }
 
-    Ok(secret)
+    Ok(values)
 }
 
 // ── Commitment verification ─────────────────────────────────────────────────
@@ -333,6 +348,20 @@ mod tests {
         let combo = vec![shares[0].clone(), shares[2].clone(), shares[4].clone()];
         let recovered = reconstruct(&combo, 3).unwrap();
         assert_eq!(recovered, secret);
+    }
+
+    #[test]
+    fn a_quorum_determines_all_other_shares() {
+        let shares = split(b"another-secret-of-various-length!", 3, 5).unwrap();
+        let quorum = [shares[4].clone(), shares[1].clone(), shares[2].clone()];
+        for s in &shares {
+            let derived = derive_share(&quorum, 3, s.index).unwrap();
+            assert_eq!(derived.to_bytes(), s.to_bytes());
+        }
+        // Too few of them give something else, not an error.
+        let wrong = derive_share(&quorum, 2, 1).unwrap();
+        assert_ne!(wrong.data, shares[0].data);
+        assert!(derive_share(&quorum[..2], 3, 1).is_err());
     }
 
     #[test]
