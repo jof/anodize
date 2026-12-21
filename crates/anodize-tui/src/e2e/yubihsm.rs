@@ -3,7 +3,7 @@
 use der::Decode;
 use x509_cert::certificate::Certificate;
 
-use super::rig::{csr, Rig};
+use super::rig::{csr, Card, Rig};
 
 const PRIMARY: &str = "0011112222";
 const SPARE: &str = "0033334444";
@@ -65,10 +65,101 @@ fn rekey_reaches_every_hsm() {
     rig.wait("Shares re-keyed");
 
     rig.back_to_menu();
+    // The disc knows where the log of either HSM stood after the Re-key.
+    let log = validate(&mut rig, &new);
+    assert_eq!(log.matches("=== Log of HSM").count(), 2, "{log}");
+    assert_eq!(log.matches("[PASS] hsm.continuity").count(), 2, "{log}");
     // Leave only the spare, which was never logged in to directly.
     rig.yubihsms.as_ref().unwrap().unplug(PRIMARY);
     rig.on("Select Operation", '4');
     rig.on("Sign and write CRL", '1');
     rig.unlock(&new);
     rig.wait("CRL #2 written");
+}
+
+/// Run validation, compare the HSMs' logs, and return VALIDATE.LOG.
+fn validate(rig: &mut Rig, quorum: &[Card]) -> String {
+    let _ = std::fs::remove_file(rig.shuttle.join("VALIDATE.LOG"));
+    rig.on("Select Operation", '8');
+    rig.on("Disc Validation Report", 'q');
+    rig.on("HSM Audit Log", '1');
+    rig.enter_shares(quorum);
+    rig.on("Combined Validation Report", 'q');
+    rig.wait("Disc validation");
+    let log = String::from_utf8(rig.shuttle_file("VALIDATE.LOG")).unwrap();
+    rig.back_to_menu();
+    log
+}
+
+/// A CA that is only used by the book passes after every kind of ceremony, with
+/// either HSM. A single signature on the side does not.
+#[test]
+fn use_of_an_hsm_outside_a_ceremony_is_found() {
+    use anodize_hsm::yubihsm_usb::mock::Code::{ExportWrapped, SignEcdsa};
+    let mut rig = Rig::with_yubihsms(&[PRIMARY, SPARE]);
+    rig.setup_blank_disc();
+    let cards = rig.init_root(&["Alice", "Bob"], 2);
+    rig.back_to_menu();
+    let passes = |rig: &mut Rig, cards: &[Card], hsms: usize| {
+        let log = validate(rig, cards);
+        assert!(!log.contains("[ERROR]"), "{log}");
+        assert!(!log.contains("[WARN]"), "{log}");
+        assert_eq!(log.matches("=== Log of HSM").count(), hsms, "{log}");
+        assert!(!log.contains("not compared"), "{log}");
+    };
+    passes(&mut rig, &cards, 1);
+
+    // The spare joins, and the first HSM leaves a trace of that in its log.
+    rig.back_up_key(&cards);
+    passes(&mut rig, &cards, 2);
+
+    // The two take turns, so their numbers do not go up from one session to
+    // the next.
+    let bus = |rig: &Rig| rig.yubihsms.as_ref().unwrap().unplug(PRIMARY).unwrap();
+    rig.issue_crl(&cards);
+    rig.back_to_menu();
+    let primary = bus(&rig);
+    rig.issue_crl(&cards);
+    rig.back_to_menu();
+    let log = validate(&mut rig, &cards);
+    assert!(!log.contains("[ERROR]"), "{log}");
+    let missing = format!("The log of HSM {PRIMARY} was not compared: ");
+    assert!(log.contains(&missing), "{log}");
+    rig.yubihsms.as_ref().unwrap().plug_back_in(primary);
+    passes(&mut rig, &cards, 2);
+
+    // Somebody signs with the spare.
+    let bus = rig.yubihsms.as_ref().unwrap();
+    bus.log(SPARE, SignEcdsa, 2, 0x0100);
+    let log = validate(&mut rig, &cards);
+    let (first, spare) = log.split_once("=== Log of HSM 0033334444").unwrap();
+    assert!(!first.contains("[ERROR]"), "{log}");
+    assert!(spare.contains("signature, object 0x0100: not on the disc"));
+
+    // Whoever copies the key out of the first one is found as well.
+    let bus = rig.yubihsms.as_ref().unwrap();
+    bus.log(PRIMARY, ExportWrapped, 2, 0x0100);
+    let log = validate(&mut rig, &cards);
+    assert!(log.contains("key copied out, object 0x0100: not on the disc"));
+}
+
+/// A report that passes must not suggest that the HSM was looked at.
+#[test]
+fn a_comparison_that_was_not_made_is_mentioned() {
+    let mut rig = Rig::with_yubihsms(&[PRIMARY]);
+    rig.setup_blank_disc();
+    rig.init_root(&["Alice", "Bob"], 2);
+    rig.back_to_menu();
+
+    rig.on("Select Operation", '8');
+    rig.on("Disc Validation Report", 'q');
+    rig.on("HSM Audit Log", '2');
+    rig.wait("Disc validation PASSED");
+    rig.wait("not compared: skipped by the operator");
+    rig.back_to_menu();
+
+    rig.yubihsms.as_ref().unwrap().unplug(PRIMARY);
+    rig.on("Select Operation", '8');
+    rig.on("Disc Validation Report", 'q');
+    rig.wait("not compared: no HSM is connected");
 }

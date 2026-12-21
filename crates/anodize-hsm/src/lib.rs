@@ -357,6 +357,9 @@ pub mod audit_log {
     pub struct HsmAuditSnapshot {
         pub unlogged_boot_events: u16,
         pub unlogged_auth_events: u16,
+        /// Whether the device logs every command that matters, stops when its
+        /// log is full, and cannot be told otherwise.
+        pub enforced: bool,
         pub entries: Vec<HsmAuditEntry>,
     }
 }

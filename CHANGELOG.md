@@ -33,6 +33,10 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   the numbers that the lost session may have used.
 - Validation, setup and the disc inspector name every track that cannot be read.
 - Disc Sync refuses a disc whose newest session cannot be read.
+- Validation compares the log of every connected YubiHSM with the disc, and
+  reports any use of the CA key since the last operation. If it cannot, or if
+  the operator skips it, the report says so. For this, every operation records
+  how far it emptied each HSM's log.
 - Key Backup turns on the permanent audit log on both YubiHSMs, also on spares
   that are already in use.
 - Setup stops at a disc whose newest `STATE.JSON` or `REVOKED.TOML` cannot be
@@ -44,6 +48,9 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   the newest, its revocations were forgotten, and the next CRL reused its number.
 - A `STATE.JSON` or `REVOKED.TOML` that could not be parsed was silently replaced
   by an older one, or by none. This also happened with discs of newer releases.
+- Validation never offered to compare the HSM's log, and passed without saying
+  so. The comparison itself would have failed on nearly every CA.
+- Validation reported an error if two HSMs of a fleet took turns.
 - Spare YubiHSMs did not enforce their audit log, so they could be used without
   leaving a trace.
 - A YubiHSM with a full log failed in the middle of a ceremony.

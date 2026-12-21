@@ -148,9 +148,9 @@ pub fn rekey_shares(
         op.note("The PIN change failed. Restoring the old PIN…");
         move_pins(vault, &prepared, Some(&new_pin), &old_pin, &[])
             .map_err(|back| unfinished(format!("{e}. Restoring the old PIN failed too: {back}")))?;
-        let hsm_log_seq = audit_seq(vault, &old_pin);
+        let hsm_log = vault.settle_logs(&[], &old_pin);
         let record = arc
-            .commit_record(intent, abandoned(sss, &new_sss, hsm_log_seq, None, &[]))
+            .commit_record(intent, abandoned(sss, &new_sss, hsm_log, None, &[]))
             .map_err(|burn| unfinished(format!("{e}. The old PIN is back, but {burn}")))?;
         if let Err(copy) = arc.export_shuttle(&record, &[]) {
             tracing::warn!("audit log not copied to the shuttle: {copy}");
@@ -162,9 +162,9 @@ pub fn rekey_shares(
 
     // 12. Commit record session
     op.note("Every HSM has the new PIN. Writing session to disc…");
-    let hsm_log_seq = audit_seq(vault, &new_pin);
+    let hsm_log = vault.settle_logs(&[], &new_pin);
     let record = arc
-        .commit_record(intent, activated(&new_sss, hsm_log_seq, None, &[]))
+        .commit_record(intent, activated(&new_sss, hsm_log, None, &[]))
         .map_err(unfinished)?;
 
     // 13. Export audit log to shuttle
@@ -254,17 +254,6 @@ pub(super) fn unfinished(reason: impl std::fmt::Display) -> Abort {
     ))
 }
 
-/// Where the HSM's own log stands. Failing to read it is no reason to stop.
-pub(super) fn audit_seq(vault: &mut dyn Vault, pin: &Pin) -> Option<u64> {
-    match vault.login(pin.clone()) {
-        Ok(mut session) => session.record_audit_seq(),
-        Err(e) => {
-            tracing::warn!("could not read the HSM audit log: {e}");
-            None
-        }
-    }
-}
-
 /// How a set of shares is described in the audit log.
 pub(crate) fn shares_event(sss: &SssMetadata) -> serde_json::Value {
     serde_json::json!({
@@ -278,7 +267,7 @@ pub(crate) fn shares_event(sss: &SssMetadata) -> serde_json::Value {
 /// The record that makes `new` the current shares.
 pub(super) fn activated(
     new: &SssMetadata,
-    hsm_log_seq: Option<u64>,
+    hsm_log: HsmLogPositions,
     fleet: Option<anodize_config::state::HsmFleet>,
     left_out: &[String],
 ) -> RecordSession {
@@ -291,7 +280,7 @@ pub(super) fn activated(
         event,
         Vec::new(),
         Some(StateDelta {
-            hsm_log_seq,
+            hsm_log,
             sss: Some(SssChange::Activate(new.clone())),
             fleet,
             ..Default::default()
@@ -303,7 +292,7 @@ pub(super) fn activated(
 pub(super) fn abandoned(
     old: &SssMetadata,
     new: &SssMetadata,
-    hsm_log_seq: Option<u64>,
+    hsm_log: HsmLogPositions,
     fleet: Option<anodize_config::state::HsmFleet>,
     left_out: &[String],
 ) -> RecordSession {
@@ -319,7 +308,7 @@ pub(super) fn abandoned(
         event,
         Vec::new(),
         Some(StateDelta {
-            hsm_log_seq,
+            hsm_log,
             sss: Some(SssChange::Abandon),
             fleet,
             ..Default::default()

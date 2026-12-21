@@ -18,7 +18,7 @@
 
 use anodize_config::state::{HsmDeviceStatus, HsmFleet, SssMetadata};
 
-use super::rekey_shares::{abandoned, activated, audit_seq, move_pins, unfinished};
+use super::rekey_shares::{abandoned, activated, move_pins, unfinished};
 use crate::ceremony::io::*;
 
 /// Run the ceremony. `env.sss` are the shares from before the Re-key.
@@ -144,11 +144,11 @@ pub fn resume_rekey(
 
     // 8. Commit record session
     op.note("Every HSM has the right PIN. Writing session to disc…");
-    let hsm_log_seq = audit_seq(vault, &keep_pin);
+    let hsm_log = vault.settle_logs(&[], &keep_pin);
     let record = if finish {
-        activated(new, hsm_log_seq, fleet, &left_out)
+        activated(new, hsm_log, fleet, &left_out)
     } else {
-        abandoned(old, new, hsm_log_seq, fleet, &left_out)
+        abandoned(old, new, hsm_log, fleet, &left_out)
     };
     let record = arc.commit_record(intent, record).map_err(unfinished)?;
 

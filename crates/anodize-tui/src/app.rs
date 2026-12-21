@@ -707,8 +707,7 @@ impl App {
         ));
 
         let initial_report = format_report(&findings);
-        // Between two PINs there is no telling which shares open the HSM.
-        let has_hsm = self.hw.actor.is_some() && !self.rekey_unfinished();
+        let no_hsm_check = self.no_hsm_check(profile);
         let disc_audit_bytes = self
             .disc
             .prior_sessions
@@ -719,6 +718,7 @@ impl App {
             .disc
             .session_state
             .as_ref()
+            .filter(|s| s.fleet.devices.len() <= 1)
             .and_then(|s| s.last_hsm_log_seq);
 
         let sss = self
@@ -739,7 +739,7 @@ impl App {
             sss,
             plan: ValidateDiscPlan {
                 initial_report,
-                has_hsm,
+                no_hsm_check,
                 disc_audit_bytes,
                 last_hsm_log_seq,
             },
@@ -766,6 +766,27 @@ impl App {
         self.ceremony_run = Some(CeremonyRun::spawn_validate_disc(env, vault, archive));
         self.ceremony.state = CeremonyPhase::OperationSelect;
         self.set_status("ValidateDisc ceremony started.");
+    }
+
+    /// Why validation cannot compare the HSMs' own logs with the disc, if so.
+    fn no_hsm_check(&self, profile: &anodize_config::Profile) -> Option<String> {
+        let reason = if profile.hsm.backend == anodize_config::HsmBackendKind::Softhsm {
+            "SoftHSM2 keeps no log"
+        } else if self.disc.session_state.is_none() {
+            "the disc has no usable CA state, so there are no shares to ask for"
+        } else if self.rekey_unfinished() {
+            // There is no telling which shares open which HSM.
+            "a Re-key is unfinished"
+        } else {
+            let connected = anodize_hsm::create_backend(profile.hsm.backend)
+                .and_then(|b| b.probe_token(&profile.hsm.token_label));
+            match connected {
+                Ok(true) => return None,
+                Ok(false) => "no HSM is connected",
+                Err(e) => return Some(e.to_string()),
+            }
+        };
+        Some(reason.into())
     }
 
     /// A Re-key stopped half-way: the disc knows two sets of shares, and each

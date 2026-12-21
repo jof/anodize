@@ -67,11 +67,11 @@ pub fn issue_crl(
     // The signing key is unlocked only for the duration of this block; the
     // session logs out + zeroizes when `sess` drops, including on early return.
     op.note("Signing CRL\u{2026}");
-    let (crl, hsm_log_seq) = {
+    let (crl, hsm_log) = {
         let mut sess = vault.login(pin)?;
         let crl = sess.issue_crl(plan, when)?;
-        let seq = sess.record_audit_seq();
-        (crl, seq)
+        let log = sess.settle_log();
+        (crl, log)
     };
 
     op.note("CRL signed. Writing record session to disc\u{2026}");
@@ -93,7 +93,7 @@ pub fn issue_crl(
             state: Some(StateDelta {
                 crl_number: Some(plan.crl_number),
                 revocation_list: plan.revocation_list.clone(),
-                hsm_log_seq,
+                hsm_log,
                 fresh_state: None,
                 sss: None,
                 fleet: None,

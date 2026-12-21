@@ -5,20 +5,27 @@
 //! cross-checks the HSM audit log, and exports a report to the shuttle.
 //!
 //! 1. show pre-computed validation report (confirm gate),
-//! 2. if an HSM is available, offer an audit-log cross-check,
-//!    a. if accepted: collect quorum → login → fetch HSM log → cross-check,
-//!    b. show combined report (confirm gate),
+//! 2. offer to compare the log of every HSM in the fleet with the disc,
+//!    a. if accepted: collect quorum → read the logs → compare,
+//!    b. show the combined report (confirm gate),
+//!    c. if it was not done for any reason, say so in the report,
 //! 3. export VALIDATE.LOG to shuttle.
 
-use anodize_audit::validate::{cross_check_hsm_log, format_report, HsmLogEntry, HsmLogSnapshot};
+use anodize_audit::validate::{
+    cross_check_hsm_log, format_titled_report, recorded_log_position, HsmLogEntry, HsmLogSnapshot,
+};
 
 use crate::ceremony::io::*;
+
+/// The login key that ceremonies use on a YubiHSM.
+const AUTH_KEY_ID: u16 = 0x0002;
 
 /// Convert the io-layer `HsmAuditLog` to the `anodize_audit::validate` type.
 fn to_validate_snapshot(log: &HsmAuditLog) -> HsmLogSnapshot {
     HsmLogSnapshot {
         unlogged_boot_events: log.unlogged_boot_events,
         unlogged_auth_events: log.unlogged_auth_events,
+        enforced: log.enforced,
         entries: log
             .entries
             .iter()
@@ -45,6 +52,38 @@ fn parse_disc_records(bytes: &[u8]) -> Vec<anodize_audit::Record> {
         .collect()
 }
 
+/// Compare the log of each HSM with the disc: one report for each. An HSM whose
+/// log cannot be read goes to `not_compared`, because a report about the disc
+/// alone is better than none.
+fn compare_logs(
+    vault: &dyn Vault,
+    pin: &Pin,
+    plan: &ValidateDiscPlan,
+    not_compared: &mut Vec<String>,
+) -> Vec<String> {
+    let logs = match vault.hsm_logs(pin) {
+        Ok(logs) => logs,
+        Err(e) => {
+            not_compared.push(format!("The HSM's log was not compared: {e}."));
+            return Vec::new();
+        }
+    };
+    let disc_records = parse_disc_records(plan.disc_audit_bytes.as_deref().unwrap_or_default());
+    let mut reports = Vec::new();
+    for (id, log) in logs {
+        match log {
+            Ok(log) => {
+                let recorded = recorded_log_position(&disc_records, &id).or(plan.last_hsm_log_seq);
+                let findings =
+                    cross_check_hsm_log(&to_validate_snapshot(&log), AUTH_KEY_ID, recorded);
+                reports.push(format_titled_report(&format!("Log of HSM {id}"), &findings));
+            }
+            Err(e) => not_compared.push(format!("The log of HSM {id} was not compared: {e}.")),
+        }
+    }
+    reports
+}
+
 /// Run the ValidateDisc ceremony.
 pub fn validate_disc(
     op: &mut dyn Operator,
@@ -58,60 +97,51 @@ pub fn validate_disc(
     let report_lines: Vec<String> = plan.initial_report.lines().map(String::from).collect();
     op.review("Disc Validation Report", &report_lines);
 
-    // 2. Optionally run the HSM audit-log cross-check.
+    // 2. Compare the HSMs' own logs. What is not compared has to be said, or a
+    //    report that passes would suggest that it was.
     let mut final_report = plan.initial_report.clone();
-
-    if plan.has_hsm {
-        let options = vec![
-            Choice {
-                key: '1',
-                label: "Run HSM audit log cross-check (requires quorum)".into(),
-            },
-            Choice {
-                key: '2',
-                label: "Skip HSM check".into(),
-            },
-        ];
-        let idx = op.choose(
-            "HSM Audit Cross-Check",
-            &["An HSM device is available for cross-checking.".into()],
-            &options,
-        )?;
-
-        if idx == 0 {
-            let pin = op.collect_quorum(&env.sss)?;
-
-            op.note("Fetching HSM audit log\u{2026}");
-            let hsm_log = {
-                let mut sess = vault.login(pin)?;
-                sess.get_hsm_audit_log()?
-            };
-
-            let disc_records = plan
-                .disc_audit_bytes
-                .as_deref()
-                .map(parse_disc_records)
-                .unwrap_or_default();
-
-            let hsm_snapshot = to_validate_snapshot(&hsm_log);
-            let hsm_findings = cross_check_hsm_log(
-                &hsm_snapshot,
-                &disc_records,
-                0x0002, // ANODIZE_AUTH_KEY_ID
-                0x0100, // SIGNING_KEY_ID
-                plan.last_hsm_log_seq,
-            );
-
-            // Build combined report: initial + HSM section.
-            let hsm_section = format_report(&hsm_findings);
-            final_report = format!(
-                "{}\n\n=== HSM Audit Log Cross-Check ===\n{}",
-                plan.initial_report, hsm_section
-            );
-
-            let combined_lines: Vec<String> = final_report.lines().map(String::from).collect();
-            op.review("Combined Validation Report", &combined_lines);
+    let mut not_compared = Vec::new();
+    let mut compare = false;
+    if let Some(reason) = &plan.no_hsm_check {
+        not_compared.push(format!("The HSM's log was not compared: {reason}."));
+    } else {
+        compare = op.choose(
+            "HSM Audit Log",
+            &[
+                "Each HSM keeps its own log. It can be compared with the disc, to find any".into(),
+                "use of the CA key outside a ceremony. That needs a quorum of the shares.".into(),
+                String::new(),
+                "Do this before the next operation, which empties the log.".into(),
+                "Connect every HSM of the fleet first.".into(),
+            ],
+            &[
+                Choice {
+                    key: '1',
+                    label: "Compare the HSMs' logs with the disc (requires quorum)".into(),
+                },
+                Choice {
+                    key: '2',
+                    label: "Skip HSM check".into(),
+                },
+            ],
+        )? == 0;
+        if !compare {
+            not_compared.push("The HSM's log was not compared: skipped by the operator.".into());
         }
+    }
+    if compare {
+        let pin = op.collect_quorum(&env.sss)?;
+        op.note("Reading the logs of the HSMs\u{2026}");
+        for section in compare_logs(vault, &pin, plan, &mut not_compared) {
+            final_report.push_str(&format!("\n\n{section}"));
+        }
+    }
+    if !not_compared.is_empty() {
+        final_report.push_str(&format!("\n\n{}\n", not_compared.join("\n")));
+    }
+    if compare {
+        let combined_lines: Vec<String> = final_report.lines().map(String::from).collect();
+        op.review("Combined Validation Report", &combined_lines);
     }
 
     // 3. Export VALIDATE.LOG to shuttle.
@@ -128,9 +158,11 @@ pub fn validate_disc(
         "PASSED"
     };
 
+    let mut detail = vec!["VALIDATE.LOG exported to shuttle.".into()];
+    detail.extend(not_compared);
     Ok(Outcome {
         headline: format!("Disc validation {status}"),
-        detail: vec!["VALIDATE.LOG exported to shuttle.".into()],
+        detail,
     })
 }
 
@@ -138,7 +170,7 @@ pub fn validate_disc(
 mod tests {
     use super::*;
     use crate::ceremony::scripts::init_root::tests::{FakeArchive, FakeOperator};
-    use anodize_audit::validate::{Finding, Severity};
+    use anodize_audit::validate::{format_report, Finding, Severity};
     use anodize_config::state::SssMetadata;
 
     fn sample_sss() -> SssMetadata {
@@ -152,7 +184,16 @@ mod tests {
         }
     }
 
-    fn sample_env(has_hsm: bool) -> Env<ValidateDiscPlan> {
+    /// `no_hsm_check` as in the plan. The disc has the log of HSM "A" up to 10.
+    fn sample_env(no_hsm_check: Option<&str>) -> Env<ValidateDiscPlan> {
+        let record = serde_json::json!({
+            "seq": 0,
+            "timestamp": "2026-01-01T00:00:00Z",
+            "event": "crl.issue",
+            "op_data": { "hsm_log": { "A": 10, "B": 3 } },
+            "prev_hash": "",
+            "entry_hash": "",
+        });
         Env {
             sss: sample_sss(),
             plan: ValidateDiscPlan {
@@ -161,121 +202,136 @@ mod tests {
                     check: "disc_status".into(),
                     message: "Disc is appendable".into(),
                 }]),
-                has_hsm,
-                disc_audit_bytes: None,
+                no_hsm_check: no_hsm_check.map(String::from),
+                disc_audit_bytes: Some(format!("{record}\n").into_bytes()),
                 last_hsm_log_seq: None,
             },
         }
     }
 
+    /// HSM "A" with a login after entry 10, and then `command`.
     struct FakeVault {
-        login_count: usize,
+        asked: std::cell::Cell<usize>,
+        command: u8,
+        fails: bool,
     }
 
     impl FakeVault {
         fn new() -> Self {
-            Self { login_count: 0 }
+            Self {
+                asked: Default::default(),
+                command: 0x4d,
+                fails: false,
+            }
         }
     }
-
-    struct FakeSession;
 
     impl Vault for FakeVault {
         fn login<'a>(&'a mut self, _pin: Pin) -> Result<Box<dyn Session + 'a>, Abort> {
-            self.login_count += 1;
-            Ok(Box::new(FakeSession))
+            Err(Abort::new("validation has no use for a session"))
         }
-    }
 
-    impl Session for FakeSession {
-        fn get_hsm_audit_log(&mut self) -> Result<HsmAuditLog, Abort> {
-            Ok(HsmAuditLog {
+        fn hsm_logs(&self, _: &Pin) -> Result<HsmLogs, Abort> {
+            self.asked.set(self.asked.get() + 1);
+            if self.fails {
+                return Err(Abort::new("USB trouble"));
+            }
+            let entry = |item, command| HsmAuditEntry {
+                item,
+                command,
+                session_key: 2,
+                target_key: 0x0100,
+                second_key: 0xffff,
+                result: 0,
+                tick: 0,
+                digest: [0; 16],
+            };
+            let log = HsmAuditLog {
                 unlogged_boot_events: 0,
                 unlogged_auth_events: 0,
-                entries: vec![],
-            })
+                enforced: true,
+                entries: vec![entry(11, 0x04), entry(12, self.command)],
+            };
+            Ok(vec![
+                ("A".into(), Ok(log)),
+                ("B".into(), Err("device not found".into())),
+            ])
         }
     }
 
     #[test]
     fn happy_path_no_hsm() {
-        let env = sample_env(false);
+        let env = sample_env(Some("no HSM is connected"));
         let mut op = FakeOperator::new();
         let mut vault = FakeVault::new();
         let mut arc = FakeArchive::new();
 
-        let result = validate_disc(&mut op, &mut vault, &mut arc, &env);
-        assert!(result.is_ok(), "expected Ok, got: {result:?}");
-
-        let out = result.unwrap();
-        assert!(out.headline.contains("PASSED"), "got: {}", out.headline);
+        let out = validate_disc(&mut op, &mut vault, &mut arc, &env).unwrap();
+        assert_eq!(out.headline, "Disc validation PASSED");
         assert!(out.detail[0].contains("VALIDATE.LOG"));
+        assert_eq!(
+            out.detail[1],
+            "The HSM's log was not compared: no HSM is connected."
+        );
 
         // Verify: no intent/record/shuttle, one direct shuttle write.
         assert_eq!(arc.intents, 0);
         assert_eq!(arc.records, 0);
         assert_eq!(arc.shuttles, 0);
         assert_eq!(arc.shuttle_directs, 1);
-
-        // No vault interaction.
-        assert_eq!(vault.login_count, 0);
-
-        // Transcript: review (report) then done.
-        assert!(op.transcript.contains(&"review".to_string()));
+        assert_eq!(vault.asked.get(), 0);
+        assert_eq!(op.transcript.iter().filter(|e| *e == "review").count(), 1);
     }
 
     #[test]
-    fn happy_path_with_hsm_crosscheck() {
-        let env = sample_env(true);
+    fn the_log_of_every_hsm_is_compared_or_mentioned() {
+        let env = sample_env(None);
+        // FakeOperator.choose returns 0 → compare
         let mut op = FakeOperator::new();
-        // FakeOperator.choose returns 0 → "Run HSM cross-check"
         let mut vault = FakeVault::new();
         let mut arc = FakeArchive::new();
 
-        let result = validate_disc(&mut op, &mut vault, &mut arc, &env);
-        assert!(result.is_ok(), "expected Ok, got: {result:?}");
+        let out = validate_disc(&mut op, &mut vault, &mut arc, &env).unwrap();
+        assert_eq!(out.headline, "Disc validation PASSED");
+        assert_eq!(
+            out.detail[1..],
+            ["The log of HSM B was not compared: device not found."]
+        );
+        assert_eq!(vault.asked.get(), 1);
+        // The report on the disc, then the combined one.
+        assert_eq!(op.transcript.iter().filter(|e| *e == "review").count(), 2);
+        assert_eq!(arc.shuttle_directs, 1);
 
-        // Should have logged in to the HSM.
-        assert_eq!(vault.login_count, 1);
+        vault.command = 0x56; // a signature nobody recorded
+        let out = validate_disc(&mut op, &mut vault, &mut arc, &env).unwrap();
+        assert_eq!(out.headline, "Disc validation FAILED");
+    }
 
-        // Two reviews: initial report + combined report.
-        let review_count = op.transcript.iter().filter(|e| *e == "review").count();
-        assert_eq!(review_count, 2, "expected two review prompts");
-
+    #[test]
+    fn an_hsm_that_cannot_be_read_does_not_cost_the_report() {
+        let env = sample_env(None);
+        let mut op = FakeOperator::new();
+        let mut vault = FakeVault::new();
+        vault.fails = true;
+        let mut arc = FakeArchive::new();
+        let out = validate_disc(&mut op, &mut vault, &mut arc, &env).unwrap();
+        assert!(out.detail[1].contains("USB trouble"), "{out:?}");
         assert_eq!(arc.shuttle_directs, 1);
     }
 
     #[test]
     fn skip_hsm_crosscheck() {
-        let env = sample_env(true);
+        let env = sample_env(None);
         let mut op = FakeOperator::new();
         // Make choose return 1 → "Skip HSM check"
         op.choose_index = Some(1);
         let mut vault = FakeVault::new();
         let mut arc = FakeArchive::new();
 
-        let result = validate_disc(&mut op, &mut vault, &mut arc, &env);
-        assert!(result.is_ok());
-
-        // No vault login.
-        assert_eq!(vault.login_count, 0);
-
-        // Only one review (initial report), no second.
-        let review_count = op.transcript.iter().filter(|e| *e == "review").count();
-        assert_eq!(review_count, 1);
-
+        let out = validate_disc(&mut op, &mut vault, &mut arc, &env).unwrap();
+        assert!(out.detail[1].contains("skipped"), "{out:?}");
+        assert_eq!(vault.asked.get(), 0);
+        assert_eq!(op.transcript.iter().filter(|e| *e == "review").count(), 1);
         assert_eq!(arc.shuttle_directs, 1);
-    }
-
-    #[test]
-    fn review_cannot_abort_so_shuttle_always_written() {
-        let env = sample_env(false);
-        let mut op = FakeOperator::new();
-        let mut vault = FakeVault::new();
-        let mut arc = FakeArchive::new();
-
-        let result = validate_disc(&mut op, &mut vault, &mut arc, &env);
-        assert!(result.is_ok());
-        assert_eq!(arc.shuttle_directs, 1, "VALIDATE.LOG always exported");
     }
 }

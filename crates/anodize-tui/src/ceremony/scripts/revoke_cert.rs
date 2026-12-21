@@ -179,11 +179,11 @@ pub fn revoke_cert(
         revocation_list: revocation_list.clone(),
         root_cert_der: plan.root_cert_der.clone(),
     };
-    let (crl, hsm_log_seq) = {
+    let (crl, hsm_log) = {
         let mut sess = vault.login(pin)?;
         let crl = sess.issue_crl(&crl_plan, when)?;
-        let seq = sess.record_audit_seq();
-        (crl, seq)
+        let log = sess.settle_log();
+        (crl, log)
     };
 
     op.note("CRL signed. Writing record session to disc\u{2026}");
@@ -218,7 +218,7 @@ pub fn revoke_cert(
             state: Some(StateDelta {
                 crl_number: Some(plan.crl_number),
                 revocation_list: revocation_list.clone(),
-                hsm_log_seq,
+                hsm_log,
                 fresh_state: None,
                 sss: None,
                 fleet: None,

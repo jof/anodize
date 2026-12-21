@@ -51,7 +51,8 @@ stay busy.
 
 ## What this does not cover
 
-The simulated YubiHSM has no audit log and does not enforce capabilities. Real
+The simulated YubiHSM does not enforce capabilities. Its log has only the logins
+and what a test adds with `Bus::log`, and it goes on when the log is full. Real
 drives differ from the emulated one, and from each other. The kernel's SG_IO
 path, the ISO and its services are only exercised in the QEMU loop
 ([E2E Test Plan](e2e-test-plan.md)). Before a release, run that, and a real

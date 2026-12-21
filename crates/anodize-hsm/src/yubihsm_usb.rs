@@ -63,7 +63,7 @@ pub(crate) fn open(
     Ok(yubihsm::Client::open(connector, credentials, reconnect)?)
 }
 
-/// The device's own log, oldest entry first.
+/// The device's own log, oldest entry first. `enforced` is left at `false`.
 #[cfg(not(feature = "mockhsm"))]
 pub(crate) fn read_log(
     _serial: SerialNumber,
@@ -75,6 +75,7 @@ pub(crate) fn read_log(
     Ok(crate::HsmAuditSnapshot {
         unlogged_boot_events: log.unlogged_boot_events,
         unlogged_auth_events: log.unlogged_auth_events,
+        enforced: false,
         entries: log
             .entries
             .iter()
@@ -121,7 +122,7 @@ pub(crate) use mock::{free_log, open, read_log, serial_numbers};
 pub mod mock {
     use std::sync::{Mutex, MutexGuard, PoisonError};
 
-    use yubihsm::command::Code;
+    pub use yubihsm::command::Code;
     use yubihsm::device::SerialNumber;
     use yubihsm::object;
 
@@ -308,6 +309,7 @@ pub mod mock {
         Ok(HsmAuditSnapshot {
             unlogged_boot_events: 0,
             unlogged_auth_events: 0,
+            enforced: false,
             entries: device.log.clone(),
         })
     }

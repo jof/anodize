@@ -20,9 +20,9 @@ use secrecy::SecretString;
 use super::harness::Bridge;
 use super::io::{
     Abort, Archive, BackupResult, BackupTarget, CrlPlan, DeviceInfo, HsmAuditEntry, HsmAuditLog,
-    IntentCommitted, IntentEvent, IntermediateReq, MigrationFile, Pin, PinCheck, RecordCommitted,
-    RecordSession, RekeyPrepared, RootCertParams, Session, SignedCert, SignedCrl, SssChange,
-    StateDelta, Timestamp, Vault,
+    HsmLogPositions, HsmLogs, IntentCommitted, IntentEvent, IntermediateReq, MigrationFile, Pin,
+    PinCheck, RecordCommitted, RecordSession, RekeyPrepared, RootCertParams, Session, SignedCert,
+    SignedCrl, SssChange, StateDelta, Timestamp, Vault,
 };
 use super::prompt::Prompt;
 use crate::media::{self, BurnProgress, IsoFile, SessionEntry};
@@ -201,6 +201,60 @@ impl Vault for HsmVault {
                 tracing::error!(device = %device_id, "PIN change failed: {e}");
                 Abort::new(format!("PIN change failed: {e}"))
             })
+    }
+
+    fn settle_logs(&self, devices: &[&str], pin: &Pin) -> HsmLogPositions {
+        let open = |id: &str| create_backend(self.backend)?.open_session_by_id(id, pin);
+        let devices = if devices.is_empty() {
+            self.device_ids().unwrap_or_default()
+        } else {
+            devices.iter().map(|d| d.to_string()).collect()
+        };
+        devices
+            .into_iter()
+            .filter_map(|id| match open(&id) {
+                Ok(hsm) => settle_log(&*hsm, &id).map(|item| (id, item)),
+                Err(e) => {
+                    tracing::warn!(device = %id, "could not open the HSM to read its log: {e}");
+                    None
+                }
+            })
+            .collect()
+    }
+
+    fn hsm_logs(&self, pin: &Pin) -> Result<HsmLogs, Abort> {
+        let backend =
+            create_backend(self.backend).map_err(|e| Abort::new(format!("HSM backend: {e}")))?;
+        let read = |id: &str| {
+            let log = backend.open_session_by_id(id, pin)?.get_audit_log()?;
+            Ok::<_, HsmError>(HsmAuditLog {
+                unlogged_boot_events: log.unlogged_boot_events,
+                unlogged_auth_events: log.unlogged_auth_events,
+                enforced: log.enforced,
+                entries: log
+                    .entries
+                    .iter()
+                    .map(|e| HsmAuditEntry {
+                        item: e.item,
+                        command: e.command,
+                        session_key: e.session_key,
+                        target_key: e.target_key,
+                        second_key: e.second_key,
+                        result: e.result,
+                        tick: e.tick,
+                        digest: e.digest,
+                    })
+                    .collect(),
+            })
+        };
+        Ok(self
+            .device_ids()?
+            .into_iter()
+            .map(|id| {
+                let log = read(&id).map_err(|e| e.to_string());
+                (id, log)
+            })
+            .collect())
     }
 
     fn discover_backup_targets(&self, pin: &Pin) -> Result<Vec<BackupTarget>, Abort> {
@@ -396,48 +450,32 @@ impl Session for HsmSession {
         self.device.clone()
     }
 
-    fn record_audit_seq(&mut self) -> Option<u64> {
-        use anodize_hsm::Hsm as _;
-        match self.actor.get_audit_log() {
-            Ok(snapshot) => {
-                let last = snapshot.entries.last()?;
-                let seq = last.item as u64;
-                if let Err(e) = self.actor.drain_audit_log(last.item) {
-                    tracing::warn!(seq = last.item, "drain_audit_log failed: {e}");
-                }
-                Some(seq)
-            }
-            Err(e) => {
-                tracing::warn!("could not read HSM audit log: {e}");
-                None
-            }
-        }
+    fn settle_log(&mut self) -> HsmLogPositions {
+        let device = match &self.device {
+            Some(d) => d.device_id.clone(),
+            None => return HsmLogPositions::new(),
+        };
+        settle_log(&self.actor, &device)
+            .map(|item| (device, item))
+            .into_iter()
+            .collect()
     }
+}
 
-    fn get_hsm_audit_log(&mut self) -> Result<HsmAuditLog, Abort> {
-        use anodize_hsm::Hsm as _;
-        let snapshot = self
-            .actor
-            .get_audit_log()
-            .map_err(|e| Abort::new(format!("HSM audit log fetch failed: {e}")))?;
-        Ok(HsmAuditLog {
-            unlogged_boot_events: snapshot.unlogged_boot_events,
-            unlogged_auth_events: snapshot.unlogged_auth_events,
-            entries: snapshot
-                .entries
-                .iter()
-                .map(|e| HsmAuditEntry {
-                    item: e.item,
-                    command: e.command,
-                    session_key: e.session_key,
-                    target_key: e.target_key,
-                    second_key: e.second_key,
-                    result: e.result,
-                    tick: e.tick,
-                    digest: e.digest,
-                })
-                .collect(),
-        })
+/// Empty the log of an HSM, and return its last entry.
+fn settle_log(hsm: &dyn anodize_hsm::Hsm, device: &str) -> Option<u64> {
+    match hsm.get_audit_log() {
+        Ok(snapshot) => {
+            let last = snapshot.entries.last()?.item;
+            if let Err(e) = hsm.drain_audit_log(last) {
+                tracing::warn!(%device, seq = last, "drain_audit_log failed: {e}");
+            }
+            Some(last.into())
+        }
+        Err(e) => {
+            tracing::warn!(%device, "could not read HSM audit log: {e}");
+            None
+        }
     }
 }
 
@@ -701,8 +739,14 @@ fn assemble_record_session(
     let log_path = staging.join("audit.log");
     let mut log = AuditLog::open(&log_path)
         .map_err(|e| Abort::new(format!("Audit log open/verify failed: {e}")))?;
-    for (name, data) in &record.audit_events {
-        log.append(name, data.clone())
+    let positions = record.state.as_ref().map(|s| &s.hsm_log);
+    let last = record.audit_events.len().saturating_sub(1);
+    for (i, (name, data)) in record.audit_events.iter().enumerate() {
+        let mut data = data.clone();
+        if let (Some(p), true) = (positions.filter(|p| !p.is_empty()), i == last) {
+            data[anodize_audit::validate::HSM_LOG_FIELD] = serde_json::json!(p);
+        }
+        log.append(name, data)
             .map_err(|e| Abort::new(format!("Audit record append failed: {e}")))?;
     }
     drop(log);
@@ -727,7 +771,7 @@ fn assemble_record_session(
         let state = if let Some(fresh) = &delta.fresh_state {
             let mut s = fresh.clone();
             s.last_audit_hash = last_entry_hash(&log_bytes);
-            if let Some(seq) = delta.hsm_log_seq {
+            if let Some(&seq) = delta.hsm_log.values().max() {
                 s.last_hsm_log_seq = Some(seq);
             }
             Some(s)
@@ -741,7 +785,7 @@ fn assemble_record_session(
                 if !delta.revocation_list.is_empty() {
                     s.revocation_list = delta.revocation_list.clone();
                 }
-                if let Some(seq) = delta.hsm_log_seq {
+                if let Some(&seq) = delta.hsm_log.values().max() {
                     s.last_hsm_log_seq = Some(seq);
                 }
                 match &delta.sss {
@@ -1133,7 +1177,7 @@ mod tests {
                 state: Some(StateDelta {
                     crl_number: Some(5),
                     revocation_list: vec![],
-                    hsm_log_seq: Some(42),
+                    hsm_log: [("HSM-A".to_string(), 42)].into(),
                     fresh_state: None,
                     sss: None,
                     fleet: None,

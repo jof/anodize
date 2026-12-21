@@ -508,7 +508,10 @@ impl Hsm for YubiHsmSession {
     }
 
     fn get_audit_log(&self) -> Result<HsmAuditSnapshot> {
-        usb::read_log(self.serial, &self.client)
+        Ok(HsmAuditSnapshot {
+            enforced: audit_enforced(&self.client),
+            ..usb::read_log(self.serial, &self.client)?
+        })
     }
 
     fn drain_audit_log(&self, up_to_seq: u16) -> Result<()> {

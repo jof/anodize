@@ -161,6 +161,9 @@ pub fn key_backup(
         (None, Some(result))
     };
 
+    // Both HSMs have logged this. Record up to where.
+    let hsm_log = vault.settle_logs(&[&src.identifier, &dst.identifier], &pin);
+
     // Build fleet update: enroll the dest device if not already present.
     let fleet_update = build_fleet_update(env, dst);
 
@@ -190,7 +193,7 @@ pub fn key_backup(
             state: Some(StateDelta {
                 crl_number: None,
                 revocation_list: Vec::new(),
-                hsm_log_seq: None,
+                hsm_log,
                 fresh_state: None,
                 sss: None,
                 fleet: fleet_update,

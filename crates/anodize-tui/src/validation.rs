@@ -125,6 +125,7 @@ fn snapshot(index: usize, session: &SessionEntry, findings: &mut Vec<Finding>) -
                 crl_number: s.crl_number,
                 last_audit_hash: s.last_audit_hash,
                 last_hsm_log_seq: s.last_hsm_log_seq,
+                hsm_count: s.fleet.devices.len(),
                 is_migration: state.is_migration,
                 custodian_names: s.sss.custodians.into_iter().map(|c| c.name).collect(),
                 revoked_serials: s.revocation_list.into_iter().map(|e| e.serial).collect(),

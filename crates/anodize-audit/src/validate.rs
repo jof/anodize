@@ -1,7 +1,7 @@
 //! Disc validation logic for the Disc Validator ceremony phase.
 //!
 //! Pure functions that take parsed session data and return findings.
-//! No HSM dependency — HSM cross-checks live in [`cross_check_hsm_log`].
+//! No HSM dependency: [`cross_check_hsm_log`] takes the HSM's log as data.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -66,6 +66,9 @@ pub struct StateFields {
     pub crl_number: u64,
     pub last_audit_hash: String,
     pub last_hsm_log_seq: Option<u64>,
+    /// How many HSMs the CA has had. `last_hsm_log_seq` is one number for all
+    /// of them.
+    pub hsm_count: usize,
     /// True if this session contains a `MIGRATION.JSON` marker.
     pub is_migration: bool,
     /// Custodian names from `STATE.JSON`, for cross-checking rekey events.
@@ -108,7 +111,7 @@ pub enum DiscStatus {
 /// - `root_cert_sha256` matches the SHA-256 of `ROOT.CRT` on disc.
 /// - CRL number is consistent with CRL-issuing events in the audit log.
 /// - Custodian list changes correspond to rekey events in the audit log.
-/// - `last_hsm_log_seq` is monotonically non-decreasing across sessions.
+/// - `last_hsm_log_seq` does not go back, as long as there is only one HSM.
 pub fn validate_state_consistency(sessions: &[SessionSnapshot]) -> Vec<Finding> {
     let mut findings = Vec::new();
 
@@ -216,11 +219,14 @@ pub fn validate_state_consistency(sessions: &[SessionSnapshot]) -> Vec<Finding> 
     for i in 1..sessions.len() {
         let prev = &sessions[i - 1];
         let curr = &sessions[i];
+        if curr.state.hsm_count > 1 {
+            continue;
+        }
 
         if let (Some(prev_seq), Some(curr_seq)) =
             (prev.state.last_hsm_log_seq, curr.state.last_hsm_log_seq)
         {
-            if curr_seq >= prev_seq {
+            if log_distance(prev_seq, curr_seq) >= 0 {
                 findings.push(Finding {
                     severity: Severity::Pass,
                     check: format!("state.hsm_log_seq[{}→{}]", i - 1, i),
@@ -267,47 +273,64 @@ pub struct HsmLogEntry {
 pub struct HsmLogSnapshot {
     pub unlogged_boot_events: u16,
     pub unlogged_auth_events: u16,
+    /// Whether the HSM cannot be used without logging it.
+    pub enforced: bool,
     pub entries: Vec<HsmLogEntry>,
 }
 
 /// Well-known YubiHSM command codes used by anodize.
 pub mod hsm_commands {
-    pub const CREATE_SESSION: u8 = 0x03;
-    pub const AUTHENTICATE_SESSION: u8 = 0x04;
-    pub const DEVICE_INFO: u8 = 0x06;
+    pub const RESET_DEVICE: u8 = 0x08;
     pub const PUT_AUTHENTICATION_KEY: u8 = 0x44;
+    pub const PUT_ASYMMETRIC_KEY: u8 = 0x45;
     pub const GENERATE_ASYMMETRIC_KEY: u8 = 0x46;
     pub const EXPORT_WRAPPED: u8 = 0x4a;
     pub const IMPORT_WRAPPED: u8 = 0x4b;
     pub const PUT_WRAP_KEY: u8 = 0x4c;
-    pub const GET_LOG_ENTRIES: u8 = 0x4d;
-    pub const GET_OBJECT_INFO: u8 = 0x4e;
     pub const SET_OPTION: u8 = 0x4f;
-    pub const GET_PSEUDO_RANDOM: u8 = 0x51;
-    pub const GET_PUBLIC_KEY: u8 = 0x54;
     pub const SIGN_ECDSA: u8 = 0x56;
     pub const DELETE_OBJECT: u8 = 0x58;
     pub const CHANGE_AUTHENTICATION_KEY: u8 = 0x6c;
 
-    /// Commands that anodize is expected to issue.
-    pub const EXPECTED: &[u8] = &[
-        CREATE_SESSION,
-        AUTHENTICATE_SESSION,
-        DEVICE_INFO,
-        PUT_AUTHENTICATION_KEY,
-        GENERATE_ASYMMETRIC_KEY,
-        EXPORT_WRAPPED,
-        IMPORT_WRAPPED,
-        PUT_WRAP_KEY,
-        GET_LOG_ENTRIES,
-        GET_OBJECT_INFO,
-        SET_OPTION,
-        GET_PSEUDO_RANDOM,
-        GET_PUBLIC_KEY,
-        SIGN_ECDSA,
-        DELETE_OBJECT,
-        CHANGE_AUTHENTICATION_KEY,
+    /// Commands that neither use nor change a key or a setting. A login and a
+    /// look at the device leave these behind.
+    pub const HARMLESS: &[u8] = &[
+        0x00, // boot
+        0x01, // echo
+        0x03, // create session
+        0x04, // authenticate session
+        0x05, // session message
+        0x06, // device info
+        0x40, // close session
+        0x41, // storage info
+        0x48, // list objects
+        0x4d, // get log entries
+        0x4e, // get object info
+        0x50, // get option
+        0x51, // get pseudo random
+        0x54, // get public key
+        0x67, // set log index
+        0x6b, // blink
+        0xff, // first entry after a factory reset
     ];
+
+    /// What a command does, for a person.
+    pub fn describe(command: u8) -> String {
+        match command {
+            RESET_DEVICE => "factory reset".into(),
+            PUT_AUTHENTICATION_KEY => "new login key".into(),
+            PUT_ASYMMETRIC_KEY => "key put in".into(),
+            GENERATE_ASYMMETRIC_KEY => "key generated".into(),
+            EXPORT_WRAPPED => "key copied out".into(),
+            IMPORT_WRAPPED => "key copied in".into(),
+            PUT_WRAP_KEY => "new wrap key".into(),
+            SET_OPTION => "setting changed".into(),
+            SIGN_ECDSA => "signature".into(),
+            DELETE_OBJECT => "object deleted".into(),
+            CHANGE_AUTHENTICATION_KEY => "PIN changed".into(),
+            other => format!("command 0x{other:02x}"),
+        }
+    }
 }
 
 // ── Validation functions ───────────────────────────────────────────────────
@@ -673,176 +696,177 @@ pub fn validate_audit_chain(sessions: &[SessionSnapshot]) -> Vec<Finding> {
     findings
 }
 
-/// Cross-check the YubiHSM internal audit log against the disc audit log.
+/// The field of an audit record that says up to where the log of each HSM is
+/// accounted for: `{"<device id>": <log item>}`. The operation read and emptied
+/// the logs up to there.
+pub const HSM_LOG_FIELD: &str = "hsm_log";
+
+/// Up to where the log of `device` is accounted for on the disc.
+pub fn recorded_log_position(disc_records: &[Record], device: &str) -> Option<u64> {
+    disc_records
+        .iter()
+        .rev()
+        .find_map(|r| r.op_data.get(HSM_LOG_FIELD)?.get(device)?.as_u64())
+}
+
+/// How far `to` is after `from` in an HSM's log. Its numbers have 16 bits and
+/// start over after 65535.
+fn log_distance(from: u64, to: u64) -> i16 {
+    (to as u16).wrapping_sub(from as u16) as i16
+}
+
+/// Compare what an HSM says it did with what the disc says it did.
 ///
-/// `anodize_auth_key_id` is the auth key ID used by anodize (typically 2).
-/// `signing_key_id` is the object ID of the ceremony signing key (typically 0x0100).
+/// Every operation empties the HSM's log and records on the disc how far
+/// (`recorded`, see [`recorded_log_position`]). So whatever used or changed a
+/// key after that is not on the disc. `None` means that the disc does not say
+/// where the log of this HSM stood; then nothing can be concluded from it.
+///
+/// `auth_key_id` is the login key that ceremonies use.
 pub fn cross_check_hsm_log(
-    hsm_log: &HsmLogSnapshot,
-    disc_records: &[Record],
-    anodize_auth_key_id: u16,
-    signing_key_id: u16,
-    last_known_seq: Option<u64>,
+    log: &HsmLogSnapshot,
+    auth_key_id: u16,
+    recorded: Option<u64>,
 ) -> Vec<Finding> {
     let mut findings = Vec::new();
+    let mut add = |severity, check: &str, message: String| {
+        findings.push(Finding {
+            severity,
+            check: check.into(),
+            message,
+        });
+    };
 
-    // Check for unlogged events (ring buffer overflow).
-    if hsm_log.unlogged_boot_events > 0 {
-        findings.push(Finding {
-            severity: Severity::Error,
-            check: "hsm.unlogged_boots".into(),
-            message: format!(
-                "{} boot event(s) were not logged — potential unaudited operations",
-                hsm_log.unlogged_boot_events
-            ),
-        });
+    // Entries that the log had no room for.
+    for (count, check, what) in [
+        (log.unlogged_boot_events, "hsm.unlogged_boots", "boot"),
+        (log.unlogged_auth_events, "hsm.unlogged_auths", "login"),
+    ] {
+        if count > 0 {
+            add(
+                Severity::Error,
+                check,
+                format!("{count} {what} event(s) are missing, because the log was full"),
+            );
+        } else {
+            add(
+                Severity::Pass,
+                check,
+                format!("No {what} events are missing"),
+            );
+        }
+    }
+    if log.enforced {
+        add(
+            Severity::Pass,
+            "hsm.enforced",
+            "The HSM cannot be used without logging it".into(),
+        );
     } else {
-        findings.push(Finding {
-            severity: Severity::Pass,
-            check: "hsm.unlogged_boots".into(),
-            message: "No unlogged boot events".into(),
-        });
+        add(
+            Severity::Warn,
+            "hsm.enforced",
+            "The HSM can be used without logging it, so this comparison proves little. \
+             A Key Backup with this HSM turns the permanent log on."
+                .into(),
+        );
     }
 
-    if hsm_log.unlogged_auth_events > 0 {
-        findings.push(Finding {
-            severity: Severity::Error,
-            check: "hsm.unlogged_auths".into(),
-            message: format!(
-                "{} authentication event(s) were not logged — potential unaudited operations",
-                hsm_log.unlogged_auth_events
+    // What came after the last operation on the disc.
+    let newer: Vec<_> = log
+        .entries
+        .iter()
+        .filter(|e| recorded.is_none_or(|r| log_distance(r, e.item.into()) > 0))
+        .collect();
+    match (recorded, newer.first()) {
+        (None, _) => add(
+            Severity::Warn,
+            "hsm.continuity",
+            "The disc does not say yet up to where this log is accounted for. \
+             The next operation with this HSM records it."
+                .into(),
+        ),
+        // Logging in to read the log leaves an entry of its own.
+        (Some(recorded), None) => add(
+            Severity::Error,
+            "hsm.continuity",
+            format!(
+                "The disc has the HSM's log up to entry {recorded}, but the HSM has nothing after \
+                 it. It was reset, or does not log"
             ),
-        });
-    } else {
-        findings.push(Finding {
-            severity: Severity::Pass,
-            check: "hsm.unlogged_auths".into(),
-            message: "No unlogged authentication events".into(),
-        });
-    }
-
-    // Check continuity with last known sequence number from STATE.JSON.
-    if let Some(last_seq) = last_known_seq {
-        if let Some(first) = hsm_log.entries.first() {
-            if (first.item as u64) > last_seq + 1 {
-                findings.push(Finding {
-                    severity: Severity::Error,
-                    check: "hsm.continuity".into(),
-                    message: format!(
-                        "Gap detected: STATE.JSON last_hsm_log_seq={last_seq}, \
-                         but oldest HSM entry is item={}. {} entries may have been lost.",
-                        first.item,
-                        first.item as u64 - last_seq - 1
+        ),
+        (Some(recorded), Some(first)) => {
+            let missing = log_distance(recorded, first.item.into()) - 1;
+            if missing > 0 {
+                add(
+                    Severity::Error,
+                    "hsm.continuity",
+                    format!(
+                        "{missing} entries after entry {recorded} are gone. Either an operation \
+                         failed before its record was on the disc, or somebody emptied the log"
                     ),
-                });
+                );
             } else {
-                findings.push(Finding {
-                    severity: Severity::Pass,
-                    check: "hsm.continuity".into(),
-                    message: format!(
-                        "HSM log continuous from last known seq {last_seq} (oldest entry: {})",
-                        first.item
-                    ),
-                });
+                add(
+                    Severity::Pass,
+                    "hsm.continuity",
+                    format!("Nothing is missing after entry {recorded}, the last on the disc"),
+                );
             }
         }
     }
 
-    // Check auth key usage — flag any operation not using anodize's auth key.
-    // Skip boot/init entries (session_key = 0xffff).
-    let foreign_ops: Vec<_> = hsm_log
-        .entries
-        .iter()
-        .filter(|e| e.session_key != 0xffff && e.session_key != anodize_auth_key_id)
-        .collect();
-
-    if foreign_ops.is_empty() {
-        findings.push(Finding {
-            severity: Severity::Pass,
-            check: "hsm.auth_key".into(),
-            message: format!("All operations used anodize auth key (0x{anodize_auth_key_id:04x})"),
-        });
-    } else {
-        for op in &foreign_ops {
-            findings.push(Finding {
-                severity: Severity::Error,
-                check: "hsm.auth_key".into(),
-                message: format!(
-                    "Item {}: command 0x{:02x} used auth key 0x{:04x} (expected 0x{:04x})",
-                    op.item, op.command, op.session_key, anodize_auth_key_id
+    // Any login with another key. Entries outside a session have 0xffff.
+    let mut foreign = false;
+    for e in &newer {
+        if e.session_key != 0xffff && e.session_key != auth_key_id {
+            foreign = true;
+            add(
+                Severity::Error,
+                "hsm.auth_key",
+                format!(
+                    "Entry {}: {} with login key 0x{:04x}, which is not ours",
+                    e.item,
+                    hsm_commands::describe(e.command),
+                    e.session_key
                 ),
-            });
+            );
         }
     }
+    if !foreign {
+        add(
+            Severity::Pass,
+            "hsm.auth_key",
+            format!("Only login key 0x{auth_key_id:04x} was used"),
+        );
+    }
 
-    // Check for unexpected commands.
-    for entry in &hsm_log.entries {
-        // Skip boot/init entries.
-        if entry.session_key == 0xffff {
+    // Any use or change of a key.
+    let mut unrecorded = false;
+    for e in &newer {
+        if hsm_commands::HARMLESS.contains(&e.command) {
             continue;
         }
-        if !hsm_commands::EXPECTED.contains(&entry.command) {
-            findings.push(Finding {
-                severity: Severity::Warn,
-                check: "hsm.command_set".into(),
-                message: format!(
-                    "Item {}: unexpected command 0x{:02x} (not in anodize's expected set)",
-                    entry.item, entry.command
-                ),
-            });
-        }
+        unrecorded = true;
+        let what = hsm_commands::describe(e.command);
+        let object = e.target_key;
+        let (severity, verdict) = match (recorded, e.result) {
+            (None, _) => (Severity::Warn, "may or may not be on the disc"),
+            (_, 0) => (Severity::Error, "not on the disc"),
+            _ => (Severity::Warn, "refused by the HSM, not on the disc"),
+        };
+        add(
+            severity,
+            "hsm.unrecorded",
+            format!("Entry {}: {what}, object 0x{object:04x}: {verdict}", e.item),
+        );
     }
-
-    // Count signing operations on the signing key and compare with disc audit log.
-    let hsm_sign_count = hsm_log
-        .entries
-        .iter()
-        .filter(|e| {
-            e.command == hsm_commands::SIGN_ECDSA
-                && e.target_key == signing_key_id
-                && e.session_key == anodize_auth_key_id
-        })
-        .count();
-
-    let disc_sign_count = disc_records
-        .iter()
-        .filter(|r| r.event == "cert.issue" || r.event == "crl.issue")
-        .count();
-
-    // Only compare if we have continuity (no gaps).
-    let has_gaps = last_known_seq.is_some_and(|seq| {
-        hsm_log
-            .entries
-            .first()
-            .is_some_and(|e| (e.item as u64) > seq + 1)
-    });
-
-    if !has_gaps {
-        if hsm_sign_count == disc_sign_count {
-            findings.push(Finding {
-                severity: Severity::Pass,
-                check: "hsm.sign_count".into(),
-                message: format!(
-                    "HSM signing operations ({hsm_sign_count}) match disc audit log \
-                     cert.issue+crl.issue events ({disc_sign_count})"
-                ),
-            });
-        } else {
-            findings.push(Finding {
-                severity: Severity::Error,
-                check: "hsm.sign_count".into(),
-                message: format!(
-                    "HSM has {hsm_sign_count} signing operations on key 0x{signing_key_id:04x}, \
-                     but disc audit log has {disc_sign_count} cert.issue+crl.issue events"
-                ),
-            });
-        }
-    } else {
-        findings.push(Finding {
-            severity: Severity::Warn,
-            check: "hsm.sign_count".into(),
-            message: "Skipping sign count comparison — HSM log has gaps".into(),
-        });
+    if !unrecorded {
+        add(
+            Severity::Pass,
+            "hsm.unrecorded",
+            "No key was used or changed since then".into(),
+        );
     }
 
     findings
@@ -852,6 +876,11 @@ pub fn cross_check_hsm_log(
 
 /// Format findings as a human-readable report.
 pub fn format_report(findings: &[Finding]) -> String {
+    format_titled_report("Disc Validation Report", findings)
+}
+
+/// The same for findings about something else than the disc.
+pub fn format_titled_report(title: &str, findings: &[Finding]) -> String {
     let mut out = String::new();
     let errors = findings
         .iter()
@@ -867,7 +896,7 @@ pub fn format_report(findings: &[Finding]) -> String {
         .count();
 
     out.push_str(&format!(
-        "=== Disc Validation Report ===\n{passes} PASS, {warns} WARN, {errors} ERROR\n\n"
+        "=== {title} ===\n{passes} PASS, {warns} WARN, {errors} ERROR\n\n"
     ));
 
     for f in findings {
@@ -944,6 +973,7 @@ mod tests {
                 crl_number: crl,
                 last_audit_hash: last_hash,
                 last_hsm_log_seq: None,
+                hsm_count: 1,
                 is_migration: false,
                 custodian_names: vec![],
                 revoked_serials: vec![],
@@ -1077,6 +1107,7 @@ mod tests {
                 crl_number: 0,
                 last_audit_hash: chain[1].entry_hash.clone(),
                 last_hsm_log_seq: None,
+                hsm_count: 1,
                 is_migration: false,
                 custodian_names: vec![],
                 revoked_serials: vec![],
@@ -1096,6 +1127,7 @@ mod tests {
                 crl_number: 1,
                 last_audit_hash: chain[2].entry_hash.clone(),
                 last_hsm_log_seq: None,
+                hsm_count: 1,
                 is_migration: false,
                 custodian_names: vec![],
                 revoked_serials: vec![],
@@ -1107,100 +1139,6 @@ mod tests {
             .filter(|f| f.severity == Severity::Error)
             .collect();
         assert!(errors.is_empty(), "unexpected errors: {errors:?}");
-    }
-
-    #[test]
-    fn hsm_unlogged_events_error() {
-        let snap = HsmLogSnapshot {
-            unlogged_boot_events: 1,
-            unlogged_auth_events: 0,
-            entries: vec![],
-        };
-        let findings = cross_check_hsm_log(&snap, &[], 2, 0x0100, None);
-        assert!(findings
-            .iter()
-            .any(|f| f.severity == Severity::Error && f.check == "hsm.unlogged_boots"));
-    }
-
-    #[test]
-    fn hsm_foreign_auth_key_error() {
-        let snap = HsmLogSnapshot {
-            unlogged_boot_events: 0,
-            unlogged_auth_events: 0,
-            entries: vec![HsmLogEntry {
-                item: 10,
-                command: hsm_commands::SIGN_ECDSA,
-                session_key: 99, // not anodize's key
-                target_key: 0x0100,
-                second_key: 0xffff,
-                result: 0,
-                tick: 1000,
-                digest: [0; 16],
-            }],
-        };
-        let findings = cross_check_hsm_log(&snap, &[], 2, 0x0100, None);
-        assert!(findings
-            .iter()
-            .any(|f| f.severity == Severity::Error && f.check == "hsm.auth_key"));
-    }
-
-    #[test]
-    fn hsm_sign_count_match() {
-        let snap = HsmLogSnapshot {
-            unlogged_boot_events: 0,
-            unlogged_auth_events: 0,
-            entries: vec![HsmLogEntry {
-                item: 5,
-                command: hsm_commands::SIGN_ECDSA,
-                session_key: 2,
-                target_key: 0x0100,
-                second_key: 0xffff,
-                result: 0,
-                tick: 1000,
-                digest: [0; 16],
-            }],
-        };
-        let disc_records = make_chain(&["cert.issue"]);
-        let findings = cross_check_hsm_log(&snap, &disc_records, 2, 0x0100, None);
-        assert!(findings
-            .iter()
-            .any(|f| f.severity == Severity::Pass && f.check == "hsm.sign_count"));
-    }
-
-    #[test]
-    fn hsm_sign_count_mismatch() {
-        let snap = HsmLogSnapshot {
-            unlogged_boot_events: 0,
-            unlogged_auth_events: 0,
-            entries: vec![
-                HsmLogEntry {
-                    item: 5,
-                    command: hsm_commands::SIGN_ECDSA,
-                    session_key: 2,
-                    target_key: 0x0100,
-                    second_key: 0xffff,
-                    result: 0,
-                    tick: 1000,
-                    digest: [0; 16],
-                },
-                HsmLogEntry {
-                    item: 6,
-                    command: hsm_commands::SIGN_ECDSA,
-                    session_key: 2,
-                    target_key: 0x0100,
-                    second_key: 0xffff,
-                    result: 0,
-                    tick: 2000,
-                    digest: [0; 16],
-                },
-            ],
-        };
-        // Disc only has one signing event.
-        let disc_records = make_chain(&["cert.issue"]);
-        let findings = cross_check_hsm_log(&snap, &disc_records, 2, 0x0100, None);
-        assert!(findings
-            .iter()
-            .any(|f| f.severity == Severity::Error && f.check == "hsm.sign_count"));
     }
 
     #[test]
@@ -1253,6 +1191,7 @@ mod tests {
                 crl_number: 0,
                 last_audit_hash: chain[1].entry_hash.clone(),
                 last_hsm_log_seq: None,
+                hsm_count: 1,
                 is_migration: false,
                 custodian_names: vec![],
                 revoked_serials: vec![],
@@ -1279,6 +1218,7 @@ mod tests {
                 crl_number: 1,
                 last_audit_hash: "x".repeat(64),
                 last_hsm_log_seq: None,
+                hsm_count: 1,
                 is_migration: false,
                 custodian_names: vec![],
                 revoked_serials: vec![],
@@ -1287,42 +1227,6 @@ mod tests {
         let findings = validate_audit_chain(&[s0, s1]);
         // Should detect the cross-session gap.
         assert!(findings.iter().any(|f| f.severity == Severity::Error));
-    }
-
-    #[test]
-    fn hsm_unexpected_command() {
-        let snap = HsmLogSnapshot {
-            unlogged_boot_events: 0,
-            unlogged_auth_events: 0,
-            entries: vec![HsmLogEntry {
-                item: 1,
-                command: 0xFE, // unknown command
-                session_key: 2,
-                target_key: 0xffff,
-                second_key: 0xffff,
-                result: 0,
-                tick: 100,
-                digest: [0; 16],
-            }],
-        };
-        let findings = cross_check_hsm_log(&snap, &[], 2, 0x0100, None);
-        assert!(findings
-            .iter()
-            .any(|f| f.severity == Severity::Warn && f.check == "hsm.command_set"));
-    }
-
-    #[test]
-    fn hsm_ring_buffer_wrap() {
-        // Simulate unlogged auth events (ring buffer overflow).
-        let snap = HsmLogSnapshot {
-            unlogged_boot_events: 0,
-            unlogged_auth_events: 3,
-            entries: vec![],
-        };
-        let findings = cross_check_hsm_log(&snap, &[], 2, 0x0100, None);
-        assert!(findings
-            .iter()
-            .any(|f| f.severity == Severity::Error && f.check == "hsm.unlogged_auths"));
     }
 
     #[test]
@@ -1375,28 +1279,6 @@ mod tests {
         assert!(findings.iter().any(|f| f.severity == Severity::Error));
     }
 
-    #[test]
-    fn hsm_continuity_gap_detected() {
-        let snap = HsmLogSnapshot {
-            unlogged_boot_events: 0,
-            unlogged_auth_events: 0,
-            entries: vec![HsmLogEntry {
-                item: 50, // gap: last known was 10
-                command: hsm_commands::GET_LOG_ENTRIES,
-                session_key: 2,
-                target_key: 0xffff,
-                second_key: 0xffff,
-                result: 0,
-                tick: 5000,
-                digest: [0; 16],
-            }],
-        };
-        let findings = cross_check_hsm_log(&snap, &[], 2, 0x0100, Some(10));
-        assert!(findings
-            .iter()
-            .any(|f| f.severity == Severity::Error && f.check == "hsm.continuity"));
-    }
-
     // ── validate_state_consistency tests ─────────────────────────────────
 
     #[test]
@@ -1415,6 +1297,7 @@ mod tests {
                 crl_number: 0,
                 last_audit_hash: String::new(),
                 last_hsm_log_seq: None,
+                hsm_count: 1,
                 is_migration: false,
                 custodian_names: vec![],
                 revoked_serials: vec![],
@@ -1439,6 +1322,7 @@ mod tests {
                 crl_number: 0,
                 last_audit_hash: String::new(),
                 last_hsm_log_seq: None,
+                hsm_count: 1,
                 is_migration: false,
                 custodian_names: vec![],
                 revoked_serials: vec![],
@@ -1462,6 +1346,7 @@ mod tests {
                 crl_number: 1,
                 last_audit_hash: String::new(),
                 last_hsm_log_seq: None,
+                hsm_count: 1,
                 is_migration: false,
                 custodian_names: vec![],
                 revoked_serials: vec![],
@@ -1485,6 +1370,7 @@ mod tests {
                 crl_number: 1,
                 last_audit_hash: String::new(),
                 last_hsm_log_seq: None,
+                hsm_count: 1,
                 is_migration: false,
                 custodian_names: vec![],
                 revoked_serials: vec![],
@@ -1507,6 +1393,7 @@ mod tests {
                 crl_number: 0,
                 last_audit_hash: String::new(),
                 last_hsm_log_seq: None,
+                hsm_count: 1,
                 is_migration: false,
                 custodian_names: vec!["Alice".into(), "Bob".into()],
                 revoked_serials: vec![],
@@ -1521,6 +1408,7 @@ mod tests {
                 crl_number: 0,
                 last_audit_hash: String::new(),
                 last_hsm_log_seq: None,
+                hsm_count: 1,
                 is_migration: false,
                 custodian_names: vec!["Charlie".into(), "Diana".into()],
                 revoked_serials: vec![],
@@ -1543,6 +1431,7 @@ mod tests {
                 crl_number: 0,
                 last_audit_hash: String::new(),
                 last_hsm_log_seq: None,
+                hsm_count: 1,
                 is_migration: false,
                 custodian_names: vec!["Alice".into(), "Bob".into()],
                 revoked_serials: vec![],
@@ -1557,6 +1446,7 @@ mod tests {
                 crl_number: 0,
                 last_audit_hash: String::new(),
                 last_hsm_log_seq: None,
+                hsm_count: 1,
                 is_migration: false,
                 custodian_names: vec!["Charlie".into(), "Diana".into()],
                 revoked_serials: vec![],
@@ -1579,6 +1469,7 @@ mod tests {
                 crl_number: 0,
                 last_audit_hash: String::new(),
                 last_hsm_log_seq: Some(10),
+                hsm_count: 1,
                 is_migration: false,
                 custodian_names: vec![],
                 revoked_serials: vec![],
@@ -1593,6 +1484,7 @@ mod tests {
                 crl_number: 0,
                 last_audit_hash: String::new(),
                 last_hsm_log_seq: Some(20),
+                hsm_count: 1,
                 is_migration: false,
                 custodian_names: vec![],
                 revoked_serials: vec![],
@@ -1615,6 +1507,7 @@ mod tests {
                 crl_number: 0,
                 last_audit_hash: String::new(),
                 last_hsm_log_seq: Some(20),
+                hsm_count: 1,
                 is_migration: false,
                 custodian_names: vec![],
                 revoked_serials: vec![],
@@ -1629,6 +1522,7 @@ mod tests {
                 crl_number: 0,
                 last_audit_hash: String::new(),
                 last_hsm_log_seq: Some(10),
+                hsm_count: 1,
                 is_migration: false,
                 custodian_names: vec![],
                 revoked_serials: vec![],
@@ -1767,5 +1661,175 @@ mod tests {
         };
         assert_eq!(errors(with(0, &["01"]), with(1, &["01", "02"])), 0);
         assert_eq!(errors(with(0, &["01", "02"]), with(1, &["02"])), 1);
+    }
+
+    // ── HSM log ─────────────────────────────────────────────────────────────
+
+    /// A log whose entries are `(item, command, login key)`.
+    fn hsm_log(entries: &[(u16, u8, u16)]) -> HsmLogSnapshot {
+        HsmLogSnapshot {
+            unlogged_boot_events: 0,
+            unlogged_auth_events: 0,
+            enforced: true,
+            entries: entries
+                .iter()
+                .map(|&(item, command, session_key)| HsmLogEntry {
+                    item,
+                    command,
+                    session_key,
+                    target_key: 0x0100,
+                    second_key: 0xffff,
+                    result: 0,
+                    tick: 0,
+                    digest: [0; 16],
+                })
+                .collect(),
+        }
+    }
+
+    fn problems(findings: &[Finding], severity: Severity) -> Vec<&str> {
+        let hits = findings.iter().filter(|f| f.severity == severity);
+        hits.map(|f| f.check.as_str()).collect()
+    }
+
+    const LOGIN: u8 = 0x04;
+    const SET_LOG_INDEX: u8 = 0x67;
+
+    /// What every ceremony leaves behind, and what the check itself adds.
+    #[test]
+    fn hsm_log_after_an_ordinary_ceremony_is_clean() {
+        let log = hsm_log(&[
+            (41, 0x4d, 2),
+            (42, SET_LOG_INDEX, 2),
+            (43, 0x40, 2),
+            (44, 0x00, 0xffff), // power off and on
+            (45, 0x03, 0xffff),
+            (46, LOGIN, 0xffff),
+        ]);
+        let findings = cross_check_hsm_log(&log, 2, Some(40));
+        assert!(findings.iter().all(|f| f.severity == Severity::Pass));
+
+        // The HSM may not have dropped what is accounted for already.
+        let log = hsm_log(&[
+            (39, hsm_commands::SIGN_ECDSA, 2),
+            (40, 0x54, 2),
+            (41, 0x4d, 2),
+        ]);
+        let findings = cross_check_hsm_log(&log, 2, Some(40));
+        assert!(findings.iter().all(|f| f.severity == Severity::Pass));
+    }
+
+    #[test]
+    fn hsm_use_after_the_last_ceremony_is_an_error() {
+        for command in [
+            hsm_commands::SIGN_ECDSA,
+            hsm_commands::EXPORT_WRAPPED,
+            hsm_commands::PUT_AUTHENTICATION_KEY,
+            hsm_commands::PUT_WRAP_KEY,
+            hsm_commands::SET_OPTION,
+            0x70, // not one we know
+        ] {
+            let mut log = hsm_log(&[(41, LOGIN, 0xffff), (42, command, 2)]);
+            let findings = cross_check_hsm_log(&log, 2, Some(40));
+            assert_eq!(problems(&findings, Severity::Error), ["hsm.unrecorded"]);
+            // Refused: worth a look, but nothing happened.
+            log.entries[1].result = 0xff;
+            let findings = cross_check_hsm_log(&log, 2, Some(40));
+            assert_eq!(problems(&findings, Severity::Error), [""; 0]);
+            assert_eq!(problems(&findings, Severity::Warn), ["hsm.unrecorded"]);
+        }
+    }
+
+    #[test]
+    fn hsm_login_with_a_foreign_key_is_an_error() {
+        let log = hsm_log(&[(41, 0x4e, 99)]);
+        let findings = cross_check_hsm_log(&log, 2, Some(40));
+        assert_eq!(problems(&findings, Severity::Error), ["hsm.auth_key"]);
+    }
+
+    #[test]
+    fn hsm_log_with_missing_entries_is_an_error() {
+        let findings = cross_check_hsm_log(&hsm_log(&[(43, LOGIN, 0xffff)]), 2, Some(40));
+        assert_eq!(problems(&findings, Severity::Error), ["hsm.continuity"]);
+        let gap = findings.iter().find(|f| f.check == "hsm.continuity");
+        assert!(gap.unwrap().message.starts_with("2 entries"), "{gap:?}");
+
+        // A reset device starts over, and one that logs nothing stays empty.
+        for log in [hsm_log(&[(1, 0xff, 0xffff), (2, 0, 0xffff)]), hsm_log(&[])] {
+            let findings = cross_check_hsm_log(&log, 2, Some(40));
+            assert_eq!(problems(&findings, Severity::Error), ["hsm.continuity"]);
+        }
+
+        let mut log = hsm_log(&[(41, LOGIN, 0xffff)]);
+        log.unlogged_boot_events = 1;
+        log.unlogged_auth_events = 3;
+        let findings = cross_check_hsm_log(&log, 2, Some(40));
+        assert_eq!(
+            problems(&findings, Severity::Error),
+            ["hsm.unlogged_boots", "hsm.unlogged_auths"]
+        );
+    }
+
+    #[test]
+    fn hsm_log_numbers_start_over_after_65535() {
+        let clean = hsm_log(&[(65535, 0x4d, 2), (0, SET_LOG_INDEX, 2), (1, LOGIN, 0xffff)]);
+        let findings = cross_check_hsm_log(&clean, 2, Some(65534));
+        assert!(findings.iter().all(|f| f.severity == Severity::Pass));
+        let used = hsm_log(&[(0, hsm_commands::SIGN_ECDSA, 2)]);
+        let findings = cross_check_hsm_log(&used, 2, Some(65535));
+        assert_eq!(problems(&findings, Severity::Error), ["hsm.unrecorded"]);
+    }
+
+    /// A disc from before positions were kept for each HSM. No false alarms.
+    #[test]
+    fn hsm_log_without_a_recorded_position_is_only_a_warning() {
+        let log = hsm_log(&[(9, hsm_commands::SIGN_ECDSA, 2)]);
+        let findings = cross_check_hsm_log(&log, 2, None);
+        assert_eq!(problems(&findings, Severity::Error), [""; 0]);
+        assert_eq!(
+            problems(&findings, Severity::Warn),
+            ["hsm.continuity", "hsm.unrecorded"]
+        );
+    }
+
+    #[test]
+    fn hsm_that_need_not_log_is_a_warning() {
+        let mut log = hsm_log(&[(41, LOGIN, 0xffff)]);
+        log.enforced = false;
+        let findings = cross_check_hsm_log(&log, 2, Some(40));
+        assert_eq!(problems(&findings, Severity::Warn), ["hsm.enforced"]);
+    }
+
+    #[test]
+    fn the_newest_position_of_each_hsm_counts() {
+        let mut records = make_chain(&["crl.issue", "hsm.backup.key", "crl.issue", "crl.issue"]);
+        records[1].op_data = serde_json::json!({ "hsm_log": { "A": 10, "B": 5 } });
+        records[2].op_data = serde_json::json!({ "hsm_log": { "A": 20 } });
+        assert_eq!(recorded_log_position(&records, "A"), Some(20));
+        assert_eq!(recorded_log_position(&records, "B"), Some(5));
+        assert_eq!(recorded_log_position(&records, "C"), None);
+    }
+
+    /// Two HSMs count separately, so taking turns is no sign of tampering.
+    #[test]
+    fn state_hsm_seq_may_go_back_with_a_second_hsm() {
+        let mut s0 = make_session_with_files(0, &[("a", "x")], &["crl.issue"], 1);
+        let mut s1 = make_session_with_files(1, &[("a", "x")], &["crl.issue"], 1);
+        s0.state.last_hsm_log_seq = Some(20);
+        s1.state.last_hsm_log_seq = Some(10);
+        let errors = |s: &[SessionSnapshot]| {
+            let findings = validate_state_consistency(s);
+            let hits = findings.iter().filter(|f| {
+                f.severity == Severity::Error && f.check.starts_with("state.hsm_log_seq")
+            });
+            hits.count()
+        };
+        assert_eq!(errors(&[s0.clone(), s1.clone()]), 1);
+        s1.state.hsm_count = 2;
+        assert_eq!(errors(&[s0.clone(), s1.clone()]), 0);
+        // The numbers of one HSM start over after 65535.
+        s1.state.hsm_count = 1;
+        s0.state.last_hsm_log_seq = Some(65530);
+        assert_eq!(errors(&[s0, s1]), 0);
     }
 }

@@ -126,7 +126,6 @@ impl UtilitiesMode {
         } else {
             lines.push("  Profile: (not loaded)".into());
         }
-        lines.push(format!("  HSM logged in: {}", app.hw.actor.is_some()));
         if let Some(ref dev) = app.disc.optical_dev {
             lines.push(format!("  Optical device: {}", dev.display()));
         }

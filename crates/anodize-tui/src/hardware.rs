@@ -4,8 +4,6 @@
 
 use std::path::Path;
 
-use anodize_hsm::HsmActor;
-
 use crate::components::status_bar::HwState;
 
 /// Hardware / peripheral polling state.
@@ -13,7 +11,6 @@ pub struct HardwareManager {
     pub hsm_state: HwState,
     pub disc_state: HwState,
     pub shuttle_state: HwState,
-    pub actor: Option<HsmActor>,
 }
 
 impl HardwareManager {
@@ -22,7 +19,6 @@ impl HardwareManager {
             hsm_state: HwState::Absent,
             disc_state: HwState::Absent,
             shuttle_state: HwState::Absent,
-            actor: None,
         }
     }
 

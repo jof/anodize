@@ -122,11 +122,11 @@ pub fn sign_csr(
         cdp_url: plan.cdp_url.clone(),
         existing_serials: plan.existing_serials.clone(),
     };
-    let (cert, hsm_log_seq) = {
+    let (cert, hsm_log) = {
         let mut sess = vault.login(pin)?;
         let cert = sess.sign_intermediate(&req, when)?;
-        let seq = sess.record_audit_seq();
-        (cert, seq)
+        let log = sess.settle_log();
+        (cert, log)
     };
 
     // 7. Operator verifies the public key fingerprint (known from the CSR
@@ -180,7 +180,7 @@ pub fn sign_csr(
             state: Some(StateDelta {
                 crl_number: None,
                 revocation_list: Vec::new(),
-                hsm_log_seq,
+                hsm_log,
                 fresh_state: None,
                 sss: None,
                 fleet: None,

@@ -131,14 +131,14 @@ YubiHSM 2 has an internal audit log (62-entry ring buffer). Anodize integrates t
 
 ### Bootstrap hardening
 
-During `YubiHsmBackend::bootstrap()`:
+When a device is taken into use, as the primary or as a spare:
 1. **Force Audit = Fix** — HSM halts rather than silently dropping entries when the ring buffer fills.
 2. **Per-command audit = Fix** — all ceremony-critical commands (`SignEcdsa`, `GenerateAsymmetricKey`, `ExportWrapped`, `ImportWrapped`, `PutWrapKey`, `ChangeAuthenticationKey`) are set to audit.
 3. **Initial log drain** — bootstrap entries are consumed so the first ceremony operation starts with a clean sequence.
 
 ### Audit continuity
 
-`STATE.JSON.last_hsm_log_seq` records the sequence number of the last consumed HSM audit entry. This anchors the disc audit log to the HSM's internal log for cross-verification during `ValidateDisc`.
+Every operation empties the log of the HSMs it used. The last event of its audit record has the field `hsm_log`, which says up to which entry, by device ID. `ValidateDisc` treats every use of a key after that entry as unrecorded; see [ceremony-validate.md](ceremony-validate.md). `STATE.JSON.last_hsm_log_seq` has the highest of these numbers. It cannot say which device it belongs to, so it is only used for older discs of a CA with one HSM.
 
 ### Audit log types
 
@@ -157,6 +157,7 @@ pub struct HsmAuditEntry {
 pub struct HsmAuditSnapshot {
     pub unlogged_boot_events: u16,
     pub unlogged_auth_events: u16,
+    pub enforced: bool,    // cannot be used without logging it
     pub entries: Vec<HsmAuditEntry>,
 }
 ```

@@ -12,10 +12,9 @@ The Disc Validator answers three questions:
    prematurely finalized.
 2. **Is the audit log intact?** — every record's hash chain links correctly
    from genesis through the current session.
-3. **Does the HSM agree?** (optional, requires quorum) — the YubiHSM's
-   internal audit log is cross-checked against the disc audit log: same
-   number of signing operations, no foreign auth keys, no unexpected commands,
-   and no unlogged events.
+3. **Does the HSM agree?** (optional, requires quorum) — was any key used or
+   changed since the last operation on the disc? Each YubiHSM keeps its own log
+   and cannot be told to stop.
 
 ## Checks Performed
 
@@ -41,25 +40,41 @@ The Disc Validator answers three questions:
 `disc.track` is only checked in the TUI. The standalone tool reads directories,
 not tracks.
 
-### Online (HSM cross-check)
+### Online (comparison with the HSMs' logs)
+
+Every operation empties the log of the HSMs it uses. In its audit record it says
+how far, for each HSM: `"hsm_log": {"0011112222": 34}`. Whatever comes after that
+entry was not an operation on this disc. These checks are made for each HSM:
 
 | Check | Severity | Description |
 |---|---|---|
-| `hsm.unlogged_boots` | PASS/ERROR | No boot events lost to ring buffer overflow |
-| `hsm.unlogged_auths` | PASS/ERROR | No auth events lost to ring buffer overflow |
-| `hsm.continuity` | PASS/ERROR | No gap between `last_hsm_log_seq` in STATE.JSON and oldest HSM entry |
-| `hsm.auth_key` | PASS/ERROR | All operations used anodize's auth key (0x0002) |
-| `hsm.command_set` | WARN | Flags unexpected command codes |
-| `hsm.sign_count` | PASS/ERROR | HSM sign ops on the ceremony key match `cert.issue` + `crl.issue` disc events |
+| `hsm.unlogged_boots` | PASS/ERROR | No boot events were lost to a full log |
+| `hsm.unlogged_auths` | PASS/ERROR | No logins were lost to a full log |
+| `hsm.enforced` | PASS/WARN | The HSM logs everything that matters, and cannot be told to stop |
+| `hsm.continuity` | PASS/WARN/ERROR | No entries are missing after the position on the disc. WARN if the disc has none yet |
+| `hsm.auth_key` | PASS/ERROR | Only anodize's login key (0x0002) was used |
+| `hsm.unrecorded` | PASS/WARN/ERROR | No key was used or changed after that position. WARN if the HSM refused it |
+
+An operation that failed after it used the HSM, but before its record was on the
+disc, shows up as missing entries. The audit log then ends with its intent.
+
+Discs written before December 2026 have one position for all HSMs, in
+`STATE.JSON`. It is used if the CA has only ever had one. Otherwise the check
+says that it cannot tell, until the next operation with that HSM.
+
+An operation does not compare the log before it empties it. So run this check
+**before** the next operation, not after.
+
+If the comparison is not made, the report and the last screen say why.
 
 ## TUI Usage
 
-1. Boot the ceremony environment and load the shuttle.
+1. Boot the ceremony environment, load the shuttle, and connect every HSM.
 2. At the operation selection screen, press **[8] Validate Disc**.
-3. The validator reads the disc and displays the report.
-4. If the HSM is available (quorum was run), press **[1] Run HSM cross-check**.
-5. Review the updated report with HSM findings.
-6. Press **[2] Export report** to write `VALIDATE.LOG` to the shuttle.
+3. Read the report on the disc.
+4. If an HSM is connected, press **[1]** to compare the HSMs' logs, and enter a
+   quorum of shares.
+5. Read the combined report. `VALIDATE.LOG` is then written to the shuttle.
 
 ## Standalone CLI
 
@@ -114,12 +129,10 @@ $ anodize-validate --staging /mnt/ceremony-disc
   vectors.
 - `crates/anodize-hsm/src/lib.rs` — `get_audit_log()` / `drain_audit_log()`
   on the `Hsm` trait; `HsmAuditEntry` / `HsmAuditSnapshot` types.
-- `crates/anodize-tui/src/ceremony_ops.rs` — TUI integration:
-  `do_validate_disc()`, `do_validate_hsm_check()`, `do_validate_export_report()`.
-- `crates/anodize-tui/src/validate_disc.rs` — standalone `anodize-validate`
-  binary.
-- `crates/anodize-config/src/state.rs` — `SessionState.last_hsm_log_seq`
-  field for HSM audit continuity anchoring.
+- `crates/anodize-tui/src/validation.rs` — the checks on a scanned disc.
+- `crates/anodize-tui/src/ceremony/scripts/validate_disc.rs` — the ceremony.
+- `Session::settle_log` / `Vault::settle_logs` in `ceremony/io.rs` — empty the
+  HSMs' logs and return the positions that go into the audit record.
 
 ## HSM Audit Log Hardening
 

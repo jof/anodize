@@ -207,11 +207,12 @@ pub struct MigrateDiscPlan {
 pub struct ValidateDiscPlan {
     /// Pre-formatted initial validation report.
     pub initial_report: String,
-    /// Whether an HSM device is available for audit-log cross-check.
-    pub has_hsm: bool,
-    /// Raw AUDIT.LOG bytes from staging, for HSM cross-check parsing.
+    /// Why the HSMs' own logs cannot be compared with the disc, if so.
+    pub no_hsm_check: Option<String>,
+    /// The newest AUDIT.LOG on the disc.
     pub disc_audit_bytes: Option<Vec<u8>>,
-    /// Last reconciled HSM log sequence from STATE.JSON.
+    /// The log position in STATE.JSON, for discs whose audit log has none. Only
+    /// set if the CA has had a single HSM, since it does not say which it is.
     pub last_hsm_log_seq: Option<u64>,
 }
 
@@ -309,8 +310,16 @@ pub struct HsmAuditEntry {
 pub struct HsmAuditLog {
     pub unlogged_boot_events: u16,
     pub unlogged_auth_events: u16,
+    /// Whether the HSM cannot be used without logging it.
+    pub enforced: bool,
     pub entries: Vec<HsmAuditEntry>,
 }
+
+/// The log of each HSM by device ID, or why it could not be read.
+pub type HsmLogs = Vec<(String, Result<HsmAuditLog, String>)>;
+
+/// Up to where the log of each HSM (by device ID) is accounted for on the disc.
+pub type HsmLogPositions = std::collections::BTreeMap<String, u64>;
 
 // ── artifacts ─────────────────────────────────────────────────────────────
 
@@ -405,7 +414,9 @@ impl RecordSession {
 pub struct StateDelta {
     pub crl_number: Option<u64>,
     pub revocation_list: Vec<RevocationEntry>,
-    pub hsm_log_seq: Option<u64>,
+    /// The HSMs whose log this operation emptied. The archive adds them to the
+    /// last audit event as well.
+    pub hsm_log: HsmLogPositions,
     /// A fresh initial state for ceremonies that create state from scratch
     /// (e.g., InitRoot). The archive fills in `last_audit_hash`.
     pub fresh_state: Option<SessionState>,
@@ -573,6 +584,18 @@ pub trait Vault {
         Err(Abort::new("change_pin not supported by this vault"))
     }
 
+    /// [`Session::settle_log`] for several HSMs: `devices`, or if there are none
+    /// the whole fleet. Leaves out those that cannot be used, since failing to
+    /// read a log is no reason to stop.
+    fn settle_logs(&self, _devices: &[&str], _pin: &Pin) -> HsmLogPositions {
+        HsmLogPositions::new()
+    }
+
+    /// The log of every HSM in the fleet, or why it could not be read.
+    fn hsm_logs(&self, _pin: &Pin) -> Result<HsmLogs, Abort> {
+        Err(Abort::new("hsm_logs not supported by this vault"))
+    }
+
     /// Discover devices/tokens available for backup operations.
     fn discover_backup_targets(&self, _pin: &Pin) -> Result<Vec<BackupTarget>, Abort> {
         Err(Abort::new("discover_backup_targets not supported"))
@@ -632,19 +655,11 @@ pub trait Session {
         None
     }
 
-    /// Return the HSM's latest internal audit-log sequence number and drain the
-    /// log up to it, so STATE.JSON can record the reconciliation point. Returns
-    /// `None` for backends without an internal audit log (e.g. SoftHSM).
-    fn record_audit_seq(&mut self) -> Option<u64> {
-        None
-    }
-
-    /// Fetch the HSM's internal audit log. Returns `Err` for backends without
-    /// an internal audit log (e.g. SoftHSM/PKCS#11).
-    fn get_hsm_audit_log(&mut self) -> Result<HsmAuditLog, Abort> {
-        Err(Abort::new(
-            "get_hsm_audit_log not supported by this session",
-        ))
+    /// Empty the HSM's own log, and say up to where. To be recorded with the
+    /// operation, so that disc validation can tell what came after it. Empty for
+    /// backends without a log (e.g. SoftHSM).
+    fn settle_log(&mut self) -> HsmLogPositions {
+        HsmLogPositions::new()
     }
 }
 

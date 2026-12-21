@@ -131,7 +131,7 @@ pub fn init_root(
 
     // Grab device info + HSM audit seq before dropping session.
     let device = sess.device_info();
-    let hsm_log_seq = sess.record_audit_seq();
+    let hsm_log = sess.settle_log();
     drop(sess);
 
     // 11. Confirm fingerprint.
@@ -227,7 +227,7 @@ pub fn init_root(
             state: Some(StateDelta {
                 crl_number: Some(1),
                 revocation_list: Vec::new(),
-                hsm_log_seq,
+                hsm_log,
                 fresh_state: Some(fresh_state),
                 sss: None,
                 fleet: None,

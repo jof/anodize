@@ -27,7 +27,7 @@ A script is generic over four traits, defined in `ceremony/io.rs`. These are the
 | Trait | Role | Key methods |
 |---|---|---|
 | `Operator` | The human in the loop | `choose`, `confirm`, `collect_quorum`, `reconfirm_clock`, `prompt_text`, `note` |
-| `Vault` → `Session` | The HSM | `login(pin) -> Session`; `Session::issue_crl`, `sign_intermediate`, `record_audit_seq`; `check_pin` and `change_pin` for the whole fleet |
+| `Vault` → `Session` | The HSM | `login(pin) -> Session`; `Session::issue_crl`, `sign_intermediate`, `settle_log`; `check_pin`, `change_pin`, `settle_logs` and `hsm_logs` for the whole fleet |
 | `Archive` | Write-once disc + shuttle USB | `commit_intent`, `commit_prepared`, `commit_record`, `export_shuttle` |
 | `Env<P>` | Read-only inputs | `sss` metadata + the operation's `plan: P`, both computed before the ceremony starts |
 
@@ -135,8 +135,8 @@ review catch.
 ## STATE.JSON is the archive's job
 
 A script never assembles `STATE.JSON`. It hands `commit_record` a `RecordSession`
-containing a semantic `StateDelta` (e.g. "crl_number is now N", "hsm_log_seq is
-M"); the `Archive` folds that delta into the base `SessionState` it holds and
+containing a semantic `StateDelta` (e.g. "crl_number is now N", "the log of
+HSM X is accounted for up to M"); the `Archive` folds that delta into the base `SessionState` it holds and
 fills in the new audit-chain head computed from the just-appended record event.
 This keeps disc/session bookkeeping out of every script.
 
