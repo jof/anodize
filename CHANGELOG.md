@@ -39,6 +39,8 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   how far it emptied each HSM's log.
 - Key Backup turns on the permanent audit log on both YubiHSMs, also on spares
   that are already in use.
+- Disc Sync writes the next session only when the drive has confirmed the one
+  before it, and offers to check again if it has not.
 - Setup stops at a disc whose newest `STATE.JSON` or `REVOKED.TOML` cannot be
   used, and says so if a newer release wrote it.
 
@@ -61,6 +63,7 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - A revoked serial with an odd number of digits was silently left out of CRLs,
   and `keyCompromise` was recorded as "unspecified".
 - Disc Sync refused every current disc.
+- Disc Sync went on, and reported success, after a failed verification.
 - After a failed verification, retrying could pass without checking enough, or
   never pass after a migration.
 - After an interrupted burn, the next session could be hidden, and reading the

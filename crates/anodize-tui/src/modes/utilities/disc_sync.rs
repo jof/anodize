@@ -2,7 +2,12 @@
 //!
 //! FSM phases:
 //!   ScanSource  → WaitTarget → ScanTarget → Confirm → Writing → Done
-//!                                                     ↗ (loop)
+//!                                                     ↗ (loop) ↘ Unconfirmed
+//!
+//! No track is written before the drive has confirmed the one before it. If it
+//! does not, the operator can have it checked again. After that the backup disc
+//! is scanned anew, as it may have been swapped in the meantime.
+//!
 //! Error is a catch-all displayed at any point.
 
 use std::sync::mpsc;
@@ -41,6 +46,11 @@ pub enum SyncPhase {
     Confirm,
     /// Writing missing sessions to target disc.
     Writing,
+    /// The current track was written, but the drive does not report it.
+    Unconfirmed {
+        reason: String,
+        expected_sessions: u16,
+    },
     /// Sync complete for this backup disc.
     Done,
     /// Error with message.
@@ -65,6 +75,8 @@ pub struct DiscSyncState {
     burn_step: Option<String>,
     burn_track_idx: usize, // which delta track we're on (0-based)
     burn_track_total: usize,
+    /// Only checking the current track again, not writing it.
+    rechecking: bool,
 
     // ── Rendering ───────────────────────────────────────────────────────
     pub scroll: u16,
@@ -85,6 +97,7 @@ impl DiscSyncState {
             burn_step: None,
             burn_track_idx: 0,
             burn_track_total: 0,
+            rechecking: false,
             scroll: 0,
             result_message: String::new(),
         }
@@ -207,6 +220,7 @@ impl DiscSyncState {
     pub fn start_writing(&mut self, dev: &std::path::Path) {
         self.burn_track_idx = 0;
         self.burn_track_total = self.delta_count;
+        self.rechecking = false;
         self.burn_step = Some("Starting…".into());
         self.phase = SyncPhase::Writing;
         self.scroll = 0;
@@ -225,6 +239,35 @@ impl DiscSyncState {
         rx
     }
 
+    /// Ask the drive again whether it knows the track that was just written.
+    pub fn recheck(&mut self, dev: &std::path::Path) {
+        let SyncPhase::Unconfirmed {
+            expected_sessions, ..
+        } = self.phase
+        else {
+            return;
+        };
+        let (tx, rx) = mpsc::channel();
+        crate::media::verify_burn_again(dev, expected_sessions, tx);
+        self.burn_rx = Some(rx);
+        self.rechecking = true;
+        self.phase = SyncPhase::Writing;
+    }
+
+    /// The drive confirmed the track after all. Write what is still missing, if
+    /// this is still the same disc.
+    fn go_on_after_recheck(&mut self, dev: &std::path::Path) {
+        self.burn_rx = None;
+        self.burn_step = None;
+        if let Err(e) = self.do_scan_target(dev) {
+            self.phase = SyncPhase::Error(e);
+        } else if self.delta_count > 0 {
+            self.start_writing(dev);
+        } else {
+            self.result_message = "Sync complete — nothing is missing on the backup disc.".into();
+        }
+    }
+
     /// Called by App on each tick to poll burn progress.
     pub fn poll_burn(&mut self, dev: &std::path::Path) {
         let rx = match self.burn_rx.as_ref() {
@@ -240,6 +283,7 @@ impl DiscSyncState {
                     msg,
                 ));
             }
+            Ok(BurnProgress::Done(Ok(()))) if self.rechecking => self.go_on_after_recheck(dev),
             Ok(BurnProgress::Done(Ok(()))) => {
                 self.burn_track_idx += 1;
                 if self.burn_track_idx < self.burn_track_total {
@@ -256,27 +300,22 @@ impl DiscSyncState {
                     self.scroll = 0;
                 }
             }
-            Ok(BurnProgress::VerifyFailed { reason: msg, .. }) => {
-                // Treat as success for disc-sync — the write itself completed.
+            Ok(BurnProgress::VerifyFailed {
+                reason,
+                expected_sessions,
+            }) => {
                 tracing::warn!(
-                    "disc-sync track {}/{}: verification warning: {msg}",
+                    "disc-sync track {}/{}: not confirmed: {reason}",
                     self.burn_track_idx + 1,
                     self.burn_track_total
                 );
-                self.burn_track_idx += 1;
-                if self.burn_track_idx < self.burn_track_total {
-                    let new_rx = self.start_next_track(dev);
-                    self.burn_rx = Some(new_rx);
-                } else {
-                    self.result_message = format!(
-                        "Sync complete — {} track(s) written (verification warning on last track).",
-                        self.burn_track_total,
-                    );
-                    self.phase = SyncPhase::Done;
-                    self.burn_step = None;
-                    self.burn_rx = None;
-                    self.scroll = 0;
-                }
+                self.phase = SyncPhase::Unconfirmed {
+                    reason,
+                    expected_sessions,
+                };
+                self.burn_step = None;
+                self.burn_rx = None;
+                self.scroll = 0;
             }
             Ok(BurnProgress::Done(Err(e))) => {
                 self.phase = SyncPhase::Error(format!(
@@ -324,6 +363,19 @@ impl DiscSyncState {
                 // No user input during writes
                 (true, SyncAction::None)
             }
+            SyncPhase::Unconfirmed { reason, .. } => match key.code {
+                KeyCode::Char('1') => (true, SyncAction::Recheck),
+                KeyCode::Esc => {
+                    self.phase = SyncPhase::Error(format!(
+                        "Sync incomplete — {} of {} track(s) confirmed.\n\
+                         The next one was written, but {reason}.\n\
+                         Scan this disc again later. The sync then goes on from there.",
+                        self.burn_track_idx, self.burn_track_total,
+                    ));
+                    (true, SyncAction::None)
+                }
+                _ => (true, SyncAction::None),
+            },
             SyncPhase::Done => match key.code {
                 KeyCode::Char('1') => {
                     self.phase = SyncPhase::WaitTarget;
@@ -369,6 +421,7 @@ impl DiscSyncState {
             SyncPhase::WaitTarget => "Disc Sync  [1] scan backup  [Esc] back",
             SyncPhase::Confirm => "Disc Sync  [Enter] write  [Esc] cancel",
             SyncPhase::Writing => "Disc Sync — writing…",
+            SyncPhase::Unconfirmed { .. } => "Disc Sync  [1] check again  [Esc] give up",
             SyncPhase::Done => "Disc Sync  [1] sync another  [Esc] back",
             SyncPhase::Error(_) => "Disc Sync  [r] retry  [Esc] back",
         }
@@ -446,6 +499,24 @@ impl DiscSyncState {
                     "  Press [Enter] to start writing, [Esc] to cancel.",
                 ));
             }
+            SyncPhase::Unconfirmed { reason, .. } => {
+                lines.push(Line::from(Span::styled(
+                    format!(
+                        "  Track {}/{} is not confirmed.",
+                        self.burn_track_idx + 1,
+                        self.burn_track_total,
+                    ),
+                    yellow,
+                )));
+                lines.push(Line::from(format!("  {reason}")));
+                lines.push(Line::from(""));
+                lines.push(Line::from(
+                    "  The write itself succeeded, but the drive does not report the session yet.",
+                ));
+                lines.push(Line::from("  Leave the disc in the drive."));
+                lines.push(Line::from(""));
+                lines.push(Line::from("  [1] Check again  [Esc] Give up"));
+            }
             SyncPhase::Writing => {
                 lines.push(Line::from(vec![
                     Span::styled("  Writing: ", bold),
@@ -498,6 +569,7 @@ pub enum SyncAction {
     ScanSource,
     ScanTarget,
     StartWrite,
+    Recheck,
 }
 
 // ── Helpers ─────────────────────────────────────────────────────────────────

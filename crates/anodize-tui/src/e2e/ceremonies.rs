@@ -408,11 +408,10 @@ fn validation_finds_tampering_on_a_real_disc() {
     );
 }
 
-#[test]
-fn disc_sync_brings_a_paired_backup_up_to_date() {
-    let Some((mut rig, cards)) = with_root() else {
-        return;
-    };
+/// Sign once more after copying the disc, and have Disc Sync ready to bring the
+/// copy, which is now in the drive, up to date. Returns the master.
+fn ready_to_sync() -> Option<(Rig, Disc)> {
+    let (mut rig, cards) = with_root()?;
     let backup = rig.drive.disc();
     put_csr(&rig);
     rig.sign_csr(&cards[..2]);
@@ -427,17 +426,113 @@ fn disc_sync_brings_a_paired_backup_up_to_date() {
     rig.drive.insert(backup);
     rig.press('1');
     rig.wait("Will write 2 new track(s)");
+    Some((rig, master))
+}
+
+fn assert_synced(rig: &Rig, master: &Disc) {
+    assert_eq!(rig.drive.disc().tracks.len(), master.tracks.len());
+    assert_disc_sound(rig);
+    let sessions = rig.sessions();
+    let files = &sessions.last().unwrap().files;
+    assert!(files.iter().any(|f| f.name == "OPS.CRT"));
+}
+
+#[test]
+fn disc_sync_brings_a_paired_backup_up_to_date() {
+    let Some((mut rig, master)) = ready_to_sync() else {
+        return;
+    };
     rig.key(KeyCode::Enter);
     rig.wait("Sync complete");
-    assert_eq!(rig.drive.disc().tracks.len(), master.tracks.len());
-    assert_disc_sound(&rig);
-    assert!(rig
-        .sessions()
-        .last()
-        .unwrap()
-        .files
-        .iter()
-        .any(|f| f.name == "OPS.CRT"));
+    assert_synced(&rig, &master);
+}
+
+/// The drive takes long to report the new session, as some do after a close.
+fn slow_to_report(rig: &Rig) {
+    rig.drive.set_faults(Faults {
+        stale_disc_info: 1000,
+        ..Default::default()
+    });
+}
+
+#[test]
+fn disc_sync_waits_until_a_track_is_confirmed() {
+    let Some((mut rig, master)) = ready_to_sync() else {
+        return;
+    };
+    let before = rig.drive.disc().tracks.len();
+    slow_to_report(&rig);
+    rig.key(KeyCode::Enter);
+    rig.wait("Track 1/2 is not confirmed");
+    // Still not there: ask again, and do not write the next one.
+    rig.press('1');
+    rig.wait("Writing");
+    rig.wait("Track 1/2 is not confirmed");
+    assert_eq!(rig.drive.disc().tracks.len(), before + 1);
+
+    rig.drive.set_faults(Faults::default());
+    rig.press('1');
+    rig.wait("Sync complete");
+    assert_synced(&rig, &master);
+}
+
+#[test]
+fn disc_sync_that_was_given_up_is_incomplete_and_can_go_on() {
+    let Some((mut rig, master)) = ready_to_sync() else {
+        return;
+    };
+    slow_to_report(&rig);
+    rig.key(KeyCode::Enter);
+    rig.wait("Track 1/2 is not confirmed");
+    rig.key(KeyCode::Esc);
+    let screen = rig.screen();
+    assert!(
+        screen.contains("Sync incomplete — 0 of 2 track(s) confirmed"),
+        "{screen}"
+    );
+    assert!(!screen.contains("Sync complete"), "{screen}");
+
+    rig.drive.set_faults(Faults::default());
+    rig.press('r');
+    rig.on("Insert a backup disc", '1');
+    rig.wait("Will write 1 new track(s)");
+    rig.key(KeyCode::Enter);
+    rig.wait("Sync complete");
+    assert_synced(&rig, &master);
+}
+
+/// The disc is swapped while the drive has yet to confirm the track.
+#[test]
+fn disc_sync_never_goes_on_with_another_disc() {
+    let Some((mut rig, _)) = ready_to_sync() else {
+        return;
+    };
+    slow_to_report(&rig);
+    rig.key(KeyCode::Enter);
+    rig.wait("Track 1/2 is not confirmed");
+    rig.drive.eject();
+    let mut other = Disc::blank(PROFILE_BD_R);
+    let mut start = 0;
+    for i in 0..9 {
+        let session = SessionEntry {
+            dir_name: format!("HOLIDAY{i}"),
+            timestamp: SystemTime::now(),
+            files: Vec::new(),
+        };
+        let data = crate::media::iso9660::build_iso(&[session], start);
+        let track = crate::media::emu::Track { start, data };
+        start += track.data.len().div_ceil(crate::media::iso9660::SECTOR) as u32;
+        other.tracks.push(track);
+    }
+    rig.drive.insert(other.clone());
+    rig.drive.set_faults(Faults::default());
+    rig.press('1');
+    let started = std::time::Instant::now();
+    while !rig.screen().contains("Backup disc has no AUDIT.LOG") {
+        assert!(started.elapsed().as_secs() < 8, "{}", rig.screen());
+        rig.tick();
+    }
+    assert_eq!(rig.drive.disc(), other);
 }
 
 #[test]

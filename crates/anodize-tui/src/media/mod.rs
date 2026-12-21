@@ -866,6 +866,23 @@ pub fn verify_burn_standalone(dev: &Path, expected_sessions: u16) -> Result<()> 
     verify_burn_core(dev, expected_sessions, None)
 }
 
+/// Same as [`verify_burn_standalone`] in a background thread. Ends with
+/// `Done(Ok(()))` or `VerifyFailed`.
+#[allow(dead_code)] // used by Disc Sync but not by seed-disc binary
+pub fn verify_burn_again(dev: &Path, expected_sessions: u16, progress: Sender<BurnProgress>) {
+    let dev = dev.to_owned();
+    std::thread::spawn(move || {
+        let result = match verify_burn(&dev, expected_sessions, &progress) {
+            Ok(()) => BurnProgress::Done(Ok(())),
+            Err(e) => BurnProgress::VerifyFailed {
+                reason: format!("{e:#}"),
+                expected_sessions,
+            },
+        };
+        progress.send(result).ok();
+    });
+}
+
 fn verify_burn_core(
     dev: &Path,
     expected_sessions: u16,

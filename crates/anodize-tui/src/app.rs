@@ -1022,6 +1022,11 @@ impl App {
                             );
                     }
                 }
+                SyncAction::Recheck => {
+                    if let Some(ref dev) = self.disc.optical_dev {
+                        self.utilities.disc_sync.recheck(dev);
+                    }
+                }
                 SyncAction::None => {}
             }
             if consumed {
