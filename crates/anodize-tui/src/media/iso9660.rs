@@ -4,11 +4,15 @@
 //!   Sectors  0–15   System area (zeros)
 //!   Sector  16      Primary Volume Descriptor
 //!   Sector  17      Volume Descriptor Set Terminator
-//!   Sector  18      Path Table L (little-endian LBAs)
-//!   Sector  19      Path Table M (big-endian LBAs)
-//!   Sector  20      Root directory records
-//!   Sectors 21..    One sector per session directory
+//!   From 18         Path Table L (little-endian LBAs)
+//!   Following       Path Table M (big-endian LBAs)
+//!   Following       Root directory records
+//!   Following       Session directories
 //!   Following       File data (sector-aligned)
+//!
+//! Every table takes as many sectors as it needs. While each fits in one, which
+//! was the only case early versions could write, they sit at 18, 19, 20 and
+//! 21.. with one sector per session.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -149,19 +153,24 @@ pub fn build_iso(sessions: &[SessionEntry], lba_offset: u32) -> Vec<u8> {
 
     // ── Compute layout ────────────────────────────────────────────────────────
     // Buffer-relative sector positions (where data sits in the image array).
-    let root_dir_sec: u32 = 20;
+    let path_l_sec: u32 = 18;
+    let path_table_secs = sectors_for(path_table_size(sessions)) as u32;
+    let path_m_sec: u32 = path_l_sec + path_table_secs;
+    let root_dir_sec: u32 = path_m_sec + path_table_secs;
     let root_dir_secs = sectors_for(root_dir_size(sessions)) as u32;
-    let session_dir_sec_start: u32 = root_dir_sec + root_dir_secs;
-    let file_data_sec_start: u32 = session_dir_sec_start + n as u32;
+    let mut cur_sec = root_dir_sec + root_dir_secs;
+    let mut session_dir_secs: Vec<u32> = Vec::with_capacity(n);
+    for sess in sessions {
+        session_dir_secs.push(cur_sec);
+        cur_sec += sectors_for(session_dir_size(&sess.files)) as u32;
+    }
 
     // On-disc LBA = buffer sector + lba_offset (stored in ISO metadata).
     let root_dir_lba: u32 = root_dir_sec + lba_offset;
-    let session_dir_lba_start: u32 = session_dir_sec_start + lba_offset;
 
     // For each session, for each file: compute buffer sector and on-disc LBA.
     let mut file_secs: Vec<Vec<u32>> = Vec::with_capacity(n);
     let mut file_lbas: Vec<Vec<u32>> = Vec::with_capacity(n);
-    let mut cur_sec = file_data_sec_start;
     for sess in sessions {
         let mut secs = Vec::with_capacity(sess.files.len());
         let mut lbas = Vec::with_capacity(sess.files.len());
@@ -210,10 +219,10 @@ pub fn build_iso(sessions: &[SessionEntry], lba_offset: u32) -> Vec<u8> {
         w32(s, 132, pt_size as u32);
 
         // Location of Type L path table (bytes 140–143, LE)
-        s[140..144].copy_from_slice(&(18u32 + lba_offset).to_le_bytes());
+        s[140..144].copy_from_slice(&(path_l_sec + lba_offset).to_le_bytes());
         // Location of Optional Type L path table (144–147): 0 (already)
         // Location of Type M path table (bytes 148–151, BE)
-        s[148..152].copy_from_slice(&(19u32 + lba_offset).to_be_bytes());
+        s[148..152].copy_from_slice(&(path_m_sec + lba_offset).to_be_bytes());
         // Location of Optional Type M path table (152–155): 0
 
         // Directory record for root (bytes 156–189, 34 bytes)
@@ -280,10 +289,11 @@ pub fn build_iso(sessions: &[SessionEntry], lba_offset: u32) -> Vec<u8> {
         s[6] = 0x01;
     }
 
-    // ── Path Tables (sectors 18 and 19) ───────────────────────────────────────
+    // ── Path Tables ───────────────────────────────────────────────────────────
+    // Unlike directory records, path table entries may cross sector boundaries.
     for le in [true, false] {
-        let sector = if le { 18usize } else { 19usize };
-        let pt = &mut image[sector * SECTOR..(sector + 1) * SECTOR];
+        let sector = if le { path_l_sec } else { path_m_sec } as usize;
+        let pt = &mut image[sector * SECTOR..(sector + path_table_secs as usize) * SECTOR];
         let mut off = 0;
         // Entry 1: root directory
         let re = path_entry(&[0x01], root_dir_lba, 1, le);
@@ -291,14 +301,14 @@ pub fn build_iso(sessions: &[SessionEntry], lba_offset: u32) -> Vec<u8> {
         off += re.len();
         // Entries 2..N+1: session subdirectories
         for (i, sess) in sessions.iter().enumerate() {
-            let dir_lba = session_dir_lba_start + i as u32;
+            let dir_lba = session_dir_secs[i] + lba_offset;
             let e = path_entry(sess.dir_name.as_bytes(), dir_lba, 1, le);
             pt[off..off + e.len()].copy_from_slice(&e);
             off += e.len();
         }
     }
 
-    // ── Root directory records (sector 20) ────────────────────────────────────
+    // ── Root directory records ────────────────────────────────────────────────
     {
         let root = &mut image[root_dir_sec as usize * SECTOR
             ..(root_dir_sec as usize + root_dir_secs as usize) * SECTOR];
@@ -313,8 +323,7 @@ pub fn build_iso(sessions: &[SessionEntry], lba_offset: u32) -> Vec<u8> {
             root_data_len,
             SystemTime::now(),
         );
-        root[off..off + dot.len()].copy_from_slice(&dot);
-        off += dot.len();
+        put_record(root, &mut off, &dot);
         // ".." parent = root itself for root dir
         let dotdot = dir_rec(
             true,
@@ -323,11 +332,10 @@ pub fn build_iso(sessions: &[SessionEntry], lba_offset: u32) -> Vec<u8> {
             root_data_len,
             SystemTime::now(),
         );
-        root[off..off + dotdot.len()].copy_from_slice(&dotdot);
-        off += dotdot.len();
+        put_record(root, &mut off, &dotdot);
         // Session subdirectories
         for (i, sess) in sessions.iter().enumerate() {
-            let dir_lba = session_dir_lba_start + i as u32;
+            let dir_lba = session_dir_secs[i] + lba_offset;
             let dir_data_len = session_dir_size(&sess.files) as u32;
             let rec = dir_rec(
                 true,
@@ -336,29 +344,28 @@ pub fn build_iso(sessions: &[SessionEntry], lba_offset: u32) -> Vec<u8> {
                 dir_data_len,
                 sess.timestamp,
             );
-            root[off..off + rec.len()].copy_from_slice(&rec);
-            off += rec.len();
+            put_record(root, &mut off, &rec);
         }
     }
 
     // ── Session directory records ──────────────────────────────────────────────
     for (i, sess) in sessions.iter().enumerate() {
-        let dir_lba = session_dir_lba_start + i as u32;
-        let dir_sec = session_dir_sec_start + i as u32;
+        let dir_sec = session_dir_secs[i];
+        let dir_lba = dir_sec + lba_offset;
         let dir_data_len = session_dir_size(&sess.files) as u32;
         let root_data_len = root_dir_size(sessions) as u32;
 
-        let sec = &mut image[dir_sec as usize * SECTOR..(dir_sec as usize + 1) * SECTOR];
+        let dir_start = dir_sec as usize * SECTOR;
+        let sec =
+            &mut image[dir_start..dir_start + (dir_data_len as usize).next_multiple_of(SECTOR)];
         let mut off = 0;
 
         // "."
         let dot = dir_rec(true, &[0x00], dir_lba, dir_data_len, sess.timestamp);
-        sec[off..off + dot.len()].copy_from_slice(&dot);
-        off += dot.len();
+        put_record(sec, &mut off, &dot);
         // ".." → root
         let dotdot = dir_rec(true, &[0x01], root_dir_lba, root_data_len, sess.timestamp);
-        sec[off..off + dotdot.len()].copy_from_slice(&dotdot);
-        off += dotdot.len();
+        put_record(sec, &mut off, &dotdot);
         // File records
         for (j, f) in sess.files.iter().enumerate() {
             let file_lba = file_lbas[i][j];
@@ -369,8 +376,7 @@ pub fn build_iso(sessions: &[SessionEntry], lba_offset: u32) -> Vec<u8> {
                 f.data.len() as u32,
                 sess.timestamp,
             );
-            sec[off..off + rec.len()].copy_from_slice(&rec);
-            off += rec.len();
+            put_record(sec, &mut off, &rec);
         }
     }
 
@@ -404,36 +410,39 @@ fn path_table_size(sessions: &[SessionEntry]) -> usize {
     root + sess_total
 }
 
+/// Where a directory record of `len` bytes goes, given that `off` is the end of
+/// the previous one. A record may not cross a sector boundary (ECMA-119
+/// §6.8.1.1), so one that does not fit starts the next sector.
+fn record_start(off: usize, len: usize) -> usize {
+    if off % SECTOR + len > SECTOR {
+        off.next_multiple_of(SECTOR)
+    } else {
+        off
+    }
+}
+
+/// Append a directory record to `dir`, which must be zeroed.
+fn put_record(dir: &mut [u8], off: &mut usize, rec: &[u8]) {
+    let start = record_start(*off, rec.len());
+    dir[start..start + rec.len()].copy_from_slice(rec);
+    *off = start + rec.len();
+}
+
+/// Size of a directory whose entries have these name lengths.
+fn dir_size(name_lens: impl Iterator<Item = usize>) -> usize {
+    // "." = 34, ".." = 34, then each entry: 33 + name length, padded to even
+    name_lens.fold(68, |off, n| {
+        let len = (33 + n).next_multiple_of(2);
+        record_start(off, len) + len
+    })
+}
+
 fn root_dir_size(sessions: &[SessionEntry]) -> usize {
-    // "." = 34, ".." = 34
-    // Each session dir entry: 33 + dir_name.len(), padded to even
-    let sess_total: usize = sessions
-        .iter()
-        .map(|s| {
-            let base = 33 + s.dir_name.len();
-            if base % 2 == 0 {
-                base
-            } else {
-                base + 1
-            }
-        })
-        .sum();
-    34 + 34 + sess_total
+    dir_size(sessions.iter().map(|s| s.dir_name.len()))
 }
 
 fn session_dir_size(files: &[IsoFile]) -> usize {
-    // "." = 34, ".." = 34
-    // Each file: 33 + name.len(), padded to even
-    let mut sz = 68usize;
-    for f in files {
-        let base = 33 + f.name.len();
-        sz += if base.is_multiple_of(2) {
-            base
-        } else {
-            base + 1
-        };
-    }
-    sz
+    dir_size(files.iter().map(|f| f.name.len()))
 }
 
 // ── parse_iso ─────────────────────────────────────────────────────────────────
@@ -532,10 +541,12 @@ fn parse_subdir(
     dir_size: usize,
     lba_offset: u32,
 ) -> Result<Vec<IsoFile>> {
-    if (dir_lba + 1) * SECTOR > image.len() {
+    let Some(dir_data) = dir_lba
+        .checked_mul(SECTOR)
+        .and_then(|start| image.get(start..start.checked_add(dir_size)?))
+    else {
         bail!("session subdir LBA {dir_lba} outside image");
-    }
-    let dir_data = &image[dir_lba * SECTOR..dir_lba * SECTOR + dir_size.min(SECTOR)];
+    };
     let mut files = Vec::new();
     let mut pos = 0usize;
 
@@ -988,5 +999,83 @@ mod tests {
         let be = u32::from_be_bytes(pvd[84..88].try_into().unwrap());
         assert_eq!(le, be, "volume space size LE={le} != BE={be}");
         assert!(le >= MIN_SECTORS as u32);
+    }
+
+    fn many(sessions: usize, files: usize) -> Vec<SessionEntry> {
+        (0..sessions)
+            .map(|i| {
+                let names: Vec<String> =
+                    (0..files).map(|f| format!("ROOT-CRL-{f:03}.CRL")).collect();
+                let files: Vec<(&str, &[u8])> =
+                    names.iter().map(|n| (n.as_str(), n.as_bytes())).collect();
+                make_session(
+                    &format!("20260425T143000_{i:09}Z-record"),
+                    1_000_000,
+                    &files,
+                )
+            })
+            .collect()
+    }
+
+    /// A CA's whole life must fit: as many sessions as the disc takes, each
+    /// carrying every certificate and CRL ever issued.
+    #[test]
+    fn full_disc_roundtrips() {
+        for (n, files) in [(255, 3), (1, 500), (60, 60)] {
+            let sessions = many(n, files);
+            let offset = 12_345;
+            let parsed = parse_iso(&build_iso(&sessions, offset), offset).unwrap();
+            assert_eq!(parsed.len(), n);
+            for (a, b) in parsed.iter().zip(&sessions) {
+                assert_eq!(a.dir_name, b.dir_name);
+                assert_eq!(a.files.len(), files, "{}", a.dir_name);
+                assert!(a
+                    .files
+                    .iter()
+                    .zip(&b.files)
+                    .all(|(x, y)| x.name == y.name && x.data == y.data));
+            }
+        }
+    }
+
+    /// Discs written before tables could grow have this exact layout, and
+    /// small images must keep it.
+    #[test]
+    fn small_images_keep_the_original_layout() {
+        let img = build_iso(&many(2, 2), 0);
+        let le = |off: usize| u32::from_le_bytes(img[off..off + 4].try_into().unwrap());
+        let pvd = 16 * SECTOR;
+        assert_eq!(le(pvd + 140), 18, "path table L");
+        assert_eq!(img[pvd + 148..pvd + 152], [0, 0, 0, 19], "path table M");
+        assert_eq!(le(pvd + 158), 20, "root directory");
+        let path_entry_2 = 18 * SECTOR + 10;
+        assert_eq!(le(path_entry_2 + 2), 21, "first session directory");
+        assert_eq!(&img[23 * SECTOR..23 * SECTOR + 16], b"ROOT-CRL-000.CRL");
+    }
+
+    /// Early versions let root directory records cross a sector boundary, from
+    /// about 30 sessions on. Those discs must stay readable.
+    #[test]
+    fn reads_records_that_cross_a_sector_boundary() {
+        let sessions = many(40, 1);
+        let mut img = build_iso(&sessions, 0);
+        let (root, pvd) = (20 * SECTOR, 16 * SECTOR);
+        // Repack the root directory without the padding.
+        let mut packed = Vec::new();
+        let mut off = root;
+        while off < 22 * SECTOR {
+            match img[off] as usize {
+                0 => off = off.next_multiple_of(SECTOR).max(off + 1),
+                len => {
+                    packed.extend_from_slice(&img[off..off + len]);
+                    off += len;
+                }
+            }
+        }
+        img[root..22 * SECTOR].fill(0);
+        img[root..root + packed.len()].copy_from_slice(&packed);
+        w32(&mut img[pvd..pvd + SECTOR], 166, packed.len() as u32);
+        let parsed = parse_iso(&img, 0).unwrap();
+        assert_eq!(parsed.len(), sessions.len());
     }
 }
