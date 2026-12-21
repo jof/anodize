@@ -220,3 +220,112 @@ fn disc_sync_refuses_a_disc_without_its_newest_session() {
         "{screen}"
     );
 }
+
+/// Share the PIN for CRL #2, up to the last prompt before the HSM signs. Track
+/// 4 is the intent.
+fn crl_up_to_signing() -> Option<(Rig, Vec<Card>)> {
+    let (mut rig, cards) = with_root()?;
+    rig.on("Select Operation", '4');
+    rig.on("Sign and write CRL", '1');
+    rig.enter_shares(&cards[..2]);
+    rig.wait("Clock Re-confirm");
+    assert_eq!(rig.drive.disc().tracks.len(), 4);
+    Some((rig, cards))
+}
+
+/// The HSM has signed by now, so the ceremony must be able to go on.
+#[test]
+fn the_record_waits_until_the_intent_can_be_read() {
+    let Some((mut rig, _)) = crl_up_to_signing() else {
+        return;
+    };
+    let disc = rig.drive.disc();
+    scratch(&rig.drive, &[4]);
+    rig.press('1');
+    let screen = rig.wait("its newest session cannot be read");
+    assert!(screen.contains("Check the Disc"), "{screen}");
+    assert!(screen.contains("Nothing was written to it."), "{screen}");
+    assert_eq!(rig.drive.disc(), disc);
+
+    scratch(&rig.drive, &[]);
+    rig.press('1');
+    rig.wait("CRL #2 written");
+    assert_eq!(rig.drive.disc().tracks.len(), 5);
+    assert_disc_sound(&rig);
+}
+
+#[test]
+fn giving_up_on_an_unreadable_intent_exports_nothing() {
+    let Some((mut rig, cards)) = crl_up_to_signing() else {
+        return;
+    };
+    let disc = rig.drive.disc();
+    scratch(&rig.drive, &[4]);
+    rig.press('1');
+    rig.wait("its newest session cannot be read");
+    rig.key(KeyCode::Esc);
+    rig.wait("Ceremony Aborted");
+    assert_eq!(rig.drive.disc(), disc);
+    assert!(!rig.shuttle_files().contains(&"root-crl-002.crl".into()));
+
+    // The next setup sees it too.
+    rig.reboot();
+    setup_stops(&mut rig);
+    scratch(&rig.drive, &[]);
+    rig.on("Disc ready in", '1');
+    rig.issue_crl(&cards[..2]);
+    assert_disc_sound(&rig);
+}
+
+/// A drive that reports the old session count for good.
+fn never_reports(drive: &Drive) {
+    drive.set_faults(Faults {
+        stale_disc_info: u32::MAX,
+        ..Default::default()
+    });
+}
+
+#[test]
+fn an_intent_that_is_never_confirmed_keeps_the_hsm_out_of_it() {
+    let Some((mut rig, cards)) = with_root() else {
+        return;
+    };
+    never_reports(&rig.drive);
+    rig.on("Select Operation", '4');
+    rig.on("Sign and write CRL", '1');
+    rig.wait("Post-burn verification failed");
+    rig.key(KeyCode::Esc);
+    let screen = rig.wait("Ceremony Aborted");
+    assert!(!screen.contains("Share Input"), "{screen}");
+    assert_eq!(rig.drive.disc().tracks.len(), 4);
+
+    rig.drive.set_faults(Faults::default());
+    rig.reboot();
+    rig.setup();
+    rig.issue_crl(&cards[..2]);
+    assert_eq!(rig.state().crl_number, 2);
+    assert_disc_sound(&rig);
+}
+
+#[test]
+fn a_record_that_is_never_confirmed_is_not_exported_but_not_lost() {
+    let Some((mut rig, cards)) = crl_up_to_signing() else {
+        return;
+    };
+    never_reports(&rig.drive);
+    rig.press('1');
+    rig.wait("Post-burn verification failed");
+    rig.key(KeyCode::Esc);
+    rig.wait("Ceremony Aborted");
+    assert_eq!(rig.drive.disc().tracks.len(), 5);
+    assert!(!rig.shuttle_files().contains(&"root-crl-002.crl".into()));
+
+    // CRL #2 is on the disc, so its number is not given out again.
+    rig.drive.set_faults(Faults::default());
+    rig.reboot();
+    rig.setup();
+    assert_eq!(rig.state().crl_number, 2);
+    rig.issue_crl(&cards[..2]);
+    assert_eq!(rig.state().crl_number, 3);
+    assert_disc_sound(&rig);
+}
