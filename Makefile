@@ -68,7 +68,7 @@ NIX_SANDBOX_FLAG :=
 endif
 
 # Source files that affect the ISO build — changing any of these triggers a rebuild.
-NIX_SOURCES := flake.nix flake.lock nix/iso.nix nix/dev-iso.nix nix/dev-burn-iso.nix
+NIX_SOURCES := flake.nix flake.lock nix/iso.nix nix/dev-iso.nix nix/dev-burn-iso.nix nix/cdemu-bdr-layout.patch
 
 # $(call nix-iso-build, <flake-output>, <dest-file>, <docker-platform>, <arch-tag>)
 ifdef NIX_BUILDER

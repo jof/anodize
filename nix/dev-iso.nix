@@ -11,6 +11,7 @@ let
   # Reuses nixpkgs' cdemu-daemon derivation, only replacing the source tree.
   cdemu-daemon = pkgs.cdemu-daemon.overrideAttrs (old: {
     src = "${cdemu-src}/cdemu-daemon";
+    patches = (old.patches or [ ]) ++ [ ./cdemu-bdr-layout.patch ];
   });
 in
 {
@@ -150,8 +151,10 @@ in
           # Build file list: base image + any additional session files
           # cdemu's ISO writer creates test-bdr-SS-TT.iso for session SS track TT
           files="'$share/test-bdr.iso'"
-          for f in "$share"/test-bdr-*.iso; do
-            [ -f "$f" ] && files="$files, '$f'"
+          # The session number starts again when an image is loaded, so sort by
+          # the track number, which does not.
+          for f in $(ls "$share"/test-bdr-*.iso 2>/dev/null | sort -t- -k4,4n); do
+            files="$files, '$f'"
           done
           echo "Loading existing BD-R image: [$files]"
           ${pkgs.glib}/bin/gdbus call --session \

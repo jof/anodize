@@ -1,0 +1,45 @@
+Load a BD-R or DVD+R image with its sessions where they were burned.
+
+libmirage lays every ISO image out as a CD, with a 150-sector pregap before
+each session. DeviceLoad then only changed the medium type, so a disc that was
+burned in the virtual drive had other track addresses after it was loaded again.
+Anodize looks for a pregap on CDs only, and so could not read any session after
+the first one.
+
+--- a/src/device-load.c
++++ b/src/device-load.c
+@@ -100,9 +100,31 @@
+             }
+         }
+ 
+-        /* Override medium type and capacity.  Do NOT change disc layout
+-         * start sector — mirage already arranged fragments relative to
+-         * the parsed layout, and changing it would break data reads. */
++        /* Mirage lays ISO images out as a CD, with a 150-sector pregap before
++         * each session.  DVD and BD have none, and the sessions were not
++         * burned with one, so put them back to where they were burned. */
++        if (wr_medium != MIRAGE_MEDIUM_CD) {
++            gint num_tracks = mirage_disc_get_number_of_tracks(self->priv->disc);
++            for (gint i = 0; i < num_tracks; i++) {
++                MirageTrack *track = mirage_disc_get_track_by_index(self->priv->disc, i, NULL);
++                if (!track) {
++                    continue;
++                }
++                MirageFragment *first = mirage_track_get_fragment_by_index(track, 0, NULL);
++                if (first) {
++                    /* A pregap has a length, but no data. */
++                    if (mirage_fragment_get_length(first) == 150 && mirage_fragment_main_data_get_size(first) == 0) {
++                        mirage_track_remove_fragment_by_index(track, 0, NULL);
++                        mirage_track_set_track_start(track, 0);
++                    }
++                    g_object_unref(first);
++                }
++                g_object_unref(track);
++            }
++            mirage_disc_layout_set_start_sector(self->priv->disc, 0);
++        }
++
++        /* Override medium type and capacity. */
+         mirage_disc_set_medium_type(self->priv->disc, wr_medium);
+         self->priv->medium_capacity = wr_capacity;
+ 

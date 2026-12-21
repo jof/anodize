@@ -216,6 +216,10 @@ In dev builds, optical disc writes go through cdemu SCSI generic passthrough, ex
 - **First boot**: creates a blank BD-R via `DeviceCreateBlank`
 - **Subsequent boots**: loads the existing image via `DeviceLoad`, preserving all prior session data
 
+A loaded disc must have the track addresses that it was burned with. cdemu lays loaded ISO images out as a CD, with a 150-sector pregap before each session, which a BD-R does not have; `nix/cdemu-bdr-layout.patch` takes it out again. Without it, only the first session can be read after a reboot.
+
+`DeviceUnload` only asks for the disc to be ejected. Wait until `DeviceGetStatus` reports an empty drive before you go on: cdemu crashes if the disc leaves during a write.
+
 This mirrors production behavior where a physical BD-R retains written sessions.
 
 ---
