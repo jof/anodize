@@ -260,16 +260,18 @@ pub fn serial_to_hex(sn: &x509_cert::serial_number::SerialNumber) -> String {
     sn.as_bytes().iter().map(|b| format!("{b:02X}")).collect()
 }
 
-/// Decode an uppercase hex serial string back to raw bytes.
-/// Returns `None` on invalid hex.
-pub fn hex_serial_to_bytes(hex: &str) -> Option<Vec<u8>> {
-    if !hex.len().is_multiple_of(2) {
+/// Parse a hex serial number. Case and leading zeros do not matter, so an odd
+/// number of digits is fine.
+///
+/// Returns `None` when no certificate can have this serial: not hex, more than
+/// 20 octets, or zero.
+pub fn parse_serial_hex(hex: &str) -> Option<x509_cert::serial_number::SerialNumber> {
+    let digits = hex.trim_start_matches('0');
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
-    (0..hex.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).ok())
-        .collect()
+    let bytes = hex::decode(format!("{:0>1$}", digits, digits.len().next_multiple_of(2))).ok()?;
+    x509_cert::serial_number::SerialNumber::new(&bytes).ok()
 }
 
 // ── Certificate field extraction ──────────────────────────────────────────────
@@ -576,8 +578,21 @@ pub(crate) mod tests {
         let sn = x509_cert::serial_number::SerialNumber::new(&[0x01, 0xAB, 0xFF]).unwrap();
         let hex = serial_to_hex(&sn);
         assert_eq!(hex, "01ABFF");
-        let bytes = hex_serial_to_bytes(&hex).unwrap();
-        assert_eq!(bytes, &[0x01, 0xAB, 0xFF]);
+        assert_eq!(parse_serial_hex(&hex), Some(sn));
+    }
+
+    #[test]
+    fn parse_serial_hex_canonicalises() {
+        let canon = |s: &str| parse_serial_hex(s).map(|sn| serial_to_hex(&sn));
+        assert_eq!(canon("abc").as_deref(), Some("0ABC"));
+        assert_eq!(canon("0abc"), canon("ABC"));
+        // DER needs a leading zero octet to keep a high-bit serial positive.
+        // Both spellings must be the same serial.
+        assert_eq!(canon("0080"), canon("80"));
+        assert_eq!(canon("7f".repeat(20).as_str()), Some("7F".repeat(20)));
+        for bad in ["", "0", "00", "xyz", "+1", &"7f".repeat(21)] {
+            assert_eq!(canon(bad), None, "{bad:?}");
+        }
     }
 
     #[test]

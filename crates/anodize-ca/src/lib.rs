@@ -530,22 +530,28 @@ pub fn sign_intermediate_csr<H: Hsm>(
 
 /// Map a free-text reason string to an RFC 5280 `CrlReason` code.
 ///
-/// Recognised values (case-insensitive, hyphens or spaces): "key-compromise",
+/// Recognised values, in any case and with or without separators (so the RFC
+/// spelling "keyCompromise" works too): "key-compromise",
 /// "ca-compromise", "affiliation-changed", "superseded",
 /// "cessation-of-operation", "certificate-hold", "remove-from-crl",
 /// "privilege-withdrawn", "aa-compromise". Unrecognised strings map to
 /// `CrlReason::Unspecified`.
 pub fn reason_str_to_crl_reason(s: &str) -> CrlReason {
-    match s.to_ascii_lowercase().replace(' ', "-").as_str() {
-        "key-compromise" => CrlReason::KeyCompromise,
-        "ca-compromise" => CrlReason::CaCompromise,
-        "affiliation-changed" => CrlReason::AffiliationChanged,
+    let letters: String = s
+        .chars()
+        .filter(char::is_ascii_alphabetic)
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    match letters.as_str() {
+        "keycompromise" => CrlReason::KeyCompromise,
+        "cacompromise" => CrlReason::CaCompromise,
+        "affiliationchanged" => CrlReason::AffiliationChanged,
         "superseded" => CrlReason::Superseded,
-        "cessation-of-operation" => CrlReason::CessationOfOperation,
-        "certificate-hold" => CrlReason::CertificateHold,
-        "remove-from-crl" => CrlReason::RemoveFromCRL,
-        "privilege-withdrawn" => CrlReason::PrivilegeWithdrawn,
-        "aa-compromise" => CrlReason::AaCompromise,
+        "cessationofoperation" => CrlReason::CessationOfOperation,
+        "certificatehold" => CrlReason::CertificateHold,
+        "removefromcrl" => CrlReason::RemoveFromCRL,
+        "privilegewithdrawn" => CrlReason::PrivilegeWithdrawn,
+        "aacompromise" => CrlReason::AaCompromise,
         _ => CrlReason::Unspecified,
     }
 }
@@ -899,4 +905,20 @@ fn build_cdp(url: &str) -> Result<CrlDistributionPoints, CaError> {
         crl_issuer: None,
     };
     Ok(CrlDistributionPoints(vec![dp]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crl_reason_accepts_every_common_spelling() {
+        for s in ["keyCompromise", "key-compromise", "Key Compromise"] {
+            assert_eq!(reason_str_to_crl_reason(s), CrlReason::KeyCompromise, "{s}");
+        }
+        assert_eq!(
+            reason_str_to_crl_reason("lost the laptop"),
+            CrlReason::Unspecified
+        );
+    }
 }

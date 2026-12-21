@@ -179,6 +179,12 @@ fn revoke_then_refresh_crl() {
     rig.wait("CRL #2 written");
     assert_eq!(revoked(&rig, 2), [serial.as_str()]);
     assert_eq!(rig.state().revocation_list[0].serial, serial);
+    assert!(
+        rig.disc_file("ROOT-CRL-002.CRL")
+            .windows(5)
+            .any(|w| w == [0x55, 0x1D, 0x15, 0x04, 0x03]),
+        "the reason code must be in the CRL"
+    );
     assert_eq!(
         rig.shuttle_file("revoked.toml"),
         rig.disc_file("REVOKED.TOML")
@@ -192,6 +198,36 @@ fn revoke_then_refresh_crl() {
     assert_eq!(revoked(&rig, 3), [serial.as_str()]);
     assert_eq!(rig.state().crl_number, 3);
     assert_disc_sound(&rig);
+}
+
+/// Type a serial by hand and return the screen after confirming the reason.
+fn revoke_manually(rig: &mut Rig, serial: &str) {
+    rig.on("Select Operation", '3');
+    rig.on("Revoke Certificate", 'm');
+    rig.wait("Serial number (hex)");
+    rig.type_text(serial);
+    rig.key(KeyCode::Enter);
+}
+
+#[test]
+fn manually_entered_serial_always_reaches_the_crl() {
+    let Some((mut rig, cards)) = with_root() else {
+        return;
+    };
+    revoke_manually(&mut rig, "xyz");
+    rig.wait("Not a serial number");
+    // An odd number of digits is how people write serials with a leading zero
+    // nibble; it must not vanish from the signed CRL.
+    rig.on("Revoke Certificate", 'm');
+    rig.wait("Serial number (hex)");
+    rig.type_text("abc");
+    rig.key(KeyCode::Enter);
+    rig.wait("Reason (optional");
+    rig.key(KeyCode::Enter);
+    rig.on("Revoke and sign CRL", '1');
+    rig.unlock(&cards[..2]);
+    rig.wait("CRL #2 written");
+    assert_eq!(revoked(&rig, 2), ["0ABC"]);
 }
 
 // ── Re-key ───────────────────────────────────────────────────────────────────

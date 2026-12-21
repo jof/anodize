@@ -288,9 +288,7 @@ pub struct HsmSession {
 
 impl Session for HsmSession {
     fn issue_crl(&mut self, plan: &CrlPlan, when: Timestamp) -> Result<SignedCrl, Abort> {
-        use crate::helpers::{
-            hex_serial_to_bytes, mechanism_error_msg, parse_rfc3339_to_system_time,
-        };
+        use crate::helpers::{mechanism_error_msg, parse_rfc3339_to_system_time, parse_serial_hex};
         use anodize_ca::{issue_crl, P384HsmSigner};
         use anodize_hsm::Hsm as _;
         use der::Decode;
@@ -314,8 +312,13 @@ impl Session for HsmSession {
             .revocation_list
             .iter()
             .filter_map(|e| {
-                let serial_bytes = hex_serial_to_bytes(&e.serial)?;
-                let sn = x509_cert::serial_number::SerialNumber::new(&serial_bytes).ok()?;
+                // Entries that are not a possible serial can sit on old discs and
+                // cannot be removed. They match no certificate, so leave them out
+                // rather than block every future CRL.
+                let Some(sn) = parse_serial_hex(&e.serial) else {
+                    tracing::warn!(serial = %e.serial, "not a valid serial; left out of the CRL");
+                    return None;
+                };
                 let t = parse_rfc3339_to_system_time(&e.revocation_time)
                     .unwrap_or_else(std::time::SystemTime::now);
                 let reason = e

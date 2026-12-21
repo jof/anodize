@@ -17,6 +17,7 @@
 use anodize_config::RevocationEntry;
 
 use crate::ceremony::io::*;
+use crate::helpers::{parse_serial_hex, serial_to_hex};
 
 /// RFC 3339 (`YYYY-MM-DDTHH:MM:SSZ`) timestamp for the revocation entry.
 fn now_rfc3339() -> String {
@@ -100,18 +101,20 @@ fn select_target(
             }
             cert.serial.clone()
         } else {
-            let typed = op
-                .prompt_text("Revoke \u{2014} manual entry", "Serial number (hex)")?
-                .trim()
-                .to_uppercase();
-            if typed.is_empty() || !typed.chars().all(|c| c.is_ascii_hexdigit()) {
-                op.note("Serial must be non-empty hex digits.");
+            let typed = op.prompt_text("Revoke \u{2014} manual entry", "Serial number (hex)")?;
+            let Some(sn) = parse_serial_hex(typed.trim()) else {
+                op.note("Not a serial number: enter 1 to 40 hex digits, not all zero.");
                 continue;
-            }
-            typed
+            };
+            serial_to_hex(&sn)
         };
 
-        if plan.revocation_list.iter().any(|e| e.serial == serial) {
+        // Older discs may hold the same serial with different leading zeros.
+        if plan
+            .revocation_list
+            .iter()
+            .any(|e| e.serial == serial || parse_serial_hex(&e.serial) == parse_serial_hex(&serial))
+        {
             op.note(&format!(
                 "Serial {serial} is already in the revocation list."
             ));
