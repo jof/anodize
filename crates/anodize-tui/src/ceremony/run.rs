@@ -80,6 +80,8 @@ pub struct CeremonyRun {
     custodian_setup: Option<CustodianSetup>,
     share_reveal: Option<ShareReveal>,
     text_buf: String,
+    /// The current prompt has been answered; keys are ignored until the next.
+    answered: bool,
     spinner: usize,
     review_scroll: u16,
     finished: bool,
@@ -487,6 +489,7 @@ impl CeremonyRun {
             custodian_setup,
             share_reveal,
             text_buf: String::new(),
+            answered: false,
             spinner: 0,
             review_scroll: 0,
             finished,
@@ -556,6 +559,7 @@ impl CeremonyRun {
                 _ => {}
             }
             self.prompt = p;
+            self.answered = false;
             self.text_buf.clear();
             self.review_scroll = 0;
         }
@@ -567,6 +571,11 @@ impl CeremonyRun {
     pub fn on_key(&mut self, key: KeyEvent) -> bool {
         if self.finished {
             return false;
+        }
+        // The worker has not moved on from the last answer yet. Its next prompt
+        // is not on screen, so nothing typed now can be meant for it.
+        if self.answered {
+            return true;
         }
         // Handle scroll keys for Review prompts before the response mapper.
         if matches!(self.prompt, Prompt::Review { .. }) {
@@ -599,6 +608,7 @@ impl CeremonyRun {
             &mut self.text_buf,
         ) {
             self.handle.answer(response);
+            self.answered = true;
             true
         } else {
             false

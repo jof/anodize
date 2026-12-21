@@ -599,6 +599,38 @@ fn recovers_from_a_burn_cut_off_after_the_files() {
 }
 
 #[test]
+fn a_doubled_keypress_does_not_answer_the_next_prompt() {
+    let Some((mut rig, cards)) = with_root() else {
+        return;
+    };
+    rig.on("Select Operation", '4');
+    rig.on("Sign and write CRL", '1');
+    rig.enter_shares(&cards[..2]);
+    rig.wait("Clock Re-confirm");
+    let sessions = rig.sessions().len();
+    // The next prompt is a retry question that '1' would also answer.
+    rig.drive.set_faults(Faults {
+        stale_disc_info: 4,
+        ..Default::default()
+    });
+    rig.press('1');
+    rig.press('1');
+    rig.press('1');
+    rig.wait("Post-burn verification failed");
+    for _ in 0..50 {
+        rig.tick();
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert!(
+        rig.screen().contains("Post-burn verification failed"),
+        "an early keypress answered this prompt"
+    );
+    rig.press('1');
+    rig.wait("CRL #2 written");
+    assert_eq!(rig.sessions().len(), sessions + 1);
+}
+
+#[test]
 fn pulled_shuttle_stops_export_after_the_disc_is_safe() {
     let Some((mut rig, cards)) = with_root() else {
         return;
