@@ -59,3 +59,8 @@ tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
 version = "0.1.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
+
+# Tests run real P-384, SHA-2 and full-screen rendering. Optimising only the
+# dependencies makes them several times faster and keeps our own code debuggable.
+[profile.dev.package."*"]
+opt-level = 2

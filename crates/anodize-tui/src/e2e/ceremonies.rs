@@ -1,0 +1,379 @@
+//! Every operation, driven from the keyboard.
+
+use std::time::SystemTime;
+
+use crossterm::event::KeyCode;
+use der::Decode;
+use x509_cert::certificate::Certificate;
+use x509_cert::crl::CertificateList;
+
+use super::rig::{csr, Card, Rig};
+use crate::helpers::serial_to_hex;
+use crate::media::emu::{Disc, Faults, PROFILE_BD_R};
+use crate::media::{IsoFile, SessionEntry};
+
+const CUSTODIANS: &[&str] = &["Alice", "Bob", "Carol"];
+
+/// A machine whose root CA exists, sitting at the operation menu.
+fn with_root() -> Option<(Rig, Vec<Card>)> {
+    let mut rig = Rig::new()?;
+    rig.setup_blank_disc();
+    let cards = rig.init_root(CUSTODIANS, 2);
+    rig.back_to_menu();
+    Some((rig, cards))
+}
+
+fn put_csr(rig: &Rig) {
+    std::fs::write(
+        rig.shuttle.join("ops.csr"),
+        csr("CN=Ops CA,O=Example Corp,C=US"),
+    )
+    .unwrap();
+}
+
+/// The properties every disc must have after every operation.
+#[track_caller]
+fn assert_disc_sound(rig: &Rig) {
+    let sessions = rig.sessions();
+    let profile = rig.shuttle_file("profile.toml");
+    let genesis = hex::encode(anodize_audit::genesis_hash(&profile));
+
+    for pair in sessions.windows(2) {
+        for f in &pair[0].files {
+            assert!(
+                pair[1].files.iter().any(|g| g.name == f.name),
+                "{} dropped {}",
+                pair[1].dir_name,
+                f.name
+            );
+        }
+    }
+
+    let mut previous_log: Vec<u8> = Vec::new();
+    for s in &sessions {
+        let Some(log) = s.files.iter().find(|f| f.name == "AUDIT.LOG") else {
+            assert!(previous_log.is_empty(), "{} lost AUDIT.LOG", s.dir_name);
+            continue;
+        };
+        assert!(
+            log.data.starts_with(&previous_log),
+            "{} rewrote audit history",
+            s.dir_name
+        );
+        previous_log = log.data.clone();
+    }
+    let mut expected_prev = genesis;
+    for line in String::from_utf8(previous_log).unwrap().lines() {
+        let r: anodize_audit::Record = serde_json::from_str(line).unwrap();
+        assert_eq!(r.prev_hash, expected_prev, "audit chain broken at {line}");
+        expected_prev = r.entry_hash;
+    }
+
+    let last = sessions.last().unwrap();
+    if last.dir_name.ends_with("-record") {
+        assert_eq!(rig.state().last_audit_hash, expected_prev);
+    }
+}
+
+// ── InitRoot and SignCsr ─────────────────────────────────────────────────────
+
+#[test]
+fn init_root_leaves_a_verifiable_ca() {
+    let Some((rig, _)) = with_root() else { return };
+    assert_eq!(rig.session_kinds(), ["landing", "intent", "record"]);
+    assert_eq!(
+        rig.events(),
+        ["cert.root.intent", "cert.root.issue", "crl.issue"]
+    );
+    assert_disc_sound(&rig);
+
+    let root_der = rig.disc_file("ROOT.CRT");
+    let root = Certificate::from_der(&root_der).unwrap();
+    anodize_ca::verify_root_cert_self_signed(&root).unwrap();
+    anodize_ca::verify_crl_issued_by(&rig.disc_file("ROOT-CRL-001.CRL"), &root).unwrap();
+
+    let state = rig.state();
+    assert_eq!((state.sss.threshold, state.sss.total), (2, 3));
+    assert_eq!(state.crl_number, 1);
+    assert_eq!(state.fleet.devices.len(), 1);
+    assert_eq!(state.fleet.devices[0].device_id, rig.token_label);
+
+    // The shuttle got the same bytes as the disc.
+    assert_eq!(rig.shuttle_file("root.crt"), root_der);
+    assert_eq!(
+        rig.shuttle_file("root-crl-001.crl"),
+        rig.disc_file("ROOT-CRL-001.CRL")
+    );
+    assert_eq!(rig.shuttle_file("audit.log"), rig.disc_file("AUDIT.LOG"));
+}
+
+#[test]
+fn sign_csr_after_reboot_with_any_quorum() {
+    let Some((mut rig, cards)) = with_root() else {
+        return;
+    };
+    put_csr(&rig);
+    rig.reboot();
+    rig.setup();
+    // Shares may be entered in any order.
+    rig.sign_csr(&[cards[2].clone(), cards[0].clone()]);
+
+    let root = Certificate::from_der(&rig.disc_file("ROOT.CRT")).unwrap();
+    let ops_der = rig.disc_file("OPS.CRT");
+    let ops = Certificate::from_der(&ops_der).unwrap();
+    anodize_ca::verify_cert_issued_by(&ops, &root).unwrap();
+    assert_eq!(rig.shuttle_file("ops.crt"), ops_der);
+    assert_eq!(
+        rig.events()[3..],
+        ["cert.csr.intent", "cert.intermediate.issue"]
+    );
+    assert_disc_sound(&rig);
+
+    // Signing the same file again must not replace the first certificate.
+    rig.back_to_menu();
+    rig.sign_csr(&cards[..2]);
+    assert_eq!(rig.disc_file("OPS.CRT"), ops_der);
+    assert_ne!(rig.disc_file("OPS_1.CRT"), ops_der);
+    assert_disc_sound(&rig);
+}
+
+// ── Revocation ───────────────────────────────────────────────────────────────
+
+/// Serials in the newest CRL.
+fn revoked(rig: &Rig, n: u64) -> Vec<String> {
+    let der = rig.disc_file(&format!("ROOT-CRL-{n:03}.CRL"));
+    let root = Certificate::from_der(&rig.disc_file("ROOT.CRT")).unwrap();
+    anodize_ca::verify_crl_issued_by(&der, &root).unwrap();
+    assert_eq!(anodize_ca::extract_crl_number(&der).unwrap(), Some(n));
+    CertificateList::from_der(&der)
+        .unwrap()
+        .tbs_cert_list
+        .revoked_certificates
+        .unwrap_or_default()
+        .iter()
+        .map(|r| serial_to_hex(&r.serial_number))
+        .collect()
+}
+
+#[test]
+fn revoke_then_refresh_crl() {
+    let Some((mut rig, cards)) = with_root() else {
+        return;
+    };
+    put_csr(&rig);
+    rig.sign_csr(&cards[..2]);
+    rig.back_to_menu();
+    let ops = Certificate::from_der(&rig.disc_file("OPS.CRT")).unwrap();
+    let serial = serial_to_hex(ops.tbs_certificate().serial_number());
+
+    rig.on("Select Operation", '3');
+    let screen = rig.wait("Revoke Certificate");
+    let row = screen.lines().find(|l| l.contains(&serial)).unwrap();
+    let key = row.split('[').nth(1).unwrap().chars().next().unwrap();
+    rig.press(key);
+    rig.wait("Reason (optional");
+    rig.type_text("keyCompromise");
+    rig.key(KeyCode::Enter);
+    rig.on("Revoke and sign CRL", '1');
+    rig.unlock(&cards[..2]);
+    rig.wait("CRL #2 written");
+    assert_eq!(revoked(&rig, 2), [serial.as_str()]);
+    assert_eq!(rig.state().revocation_list[0].serial, serial);
+    assert_eq!(
+        rig.shuttle_file("revoked.toml"),
+        rig.disc_file("REVOKED.TOML")
+    );
+    rig.back_to_menu();
+
+    rig.on("Select Operation", '4');
+    rig.on("Sign and write CRL", '1');
+    rig.unlock(&cards[..2]);
+    rig.wait("CRL #3 written");
+    assert_eq!(revoked(&rig, 3), [serial.as_str()]);
+    assert_eq!(rig.state().crl_number, 3);
+    assert_disc_sound(&rig);
+}
+
+// ── Disc handling ────────────────────────────────────────────────────────────
+
+#[test]
+fn migrate_copies_everything_and_the_ca_carries_on() {
+    let Some((mut rig, cards)) = with_root() else {
+        return;
+    };
+    let before = rig.sessions().pop().unwrap();
+    rig.on("Select Operation", '6');
+    let screen = rig.on("Disc Migration", '1');
+    assert!(screen.contains("Audit chain : OK"), "{screen}");
+    rig.wait("Swap Disc");
+    let old = rig.drive.eject();
+    rig.drive.insert(Disc::blank(PROFILE_BD_R));
+    rig.press('1');
+    rig.wait("Disc migrated");
+
+    let after = rig.sessions().pop().unwrap();
+    for f in &before.files {
+        let copy = after.files.iter().find(|g| g.name == f.name).unwrap();
+        assert_eq!(copy.data, f.data, "{}", f.name);
+    }
+    assert_eq!(old.tracks.len(), 3, "source disc untouched");
+
+    rig.back_to_menu();
+    put_csr(&rig);
+    rig.sign_csr(&cards[..2]);
+    assert_disc_sound(&rig);
+}
+
+#[test]
+fn foreign_disc_is_refused_and_left_alone() {
+    let Some(mut rig) = Rig::new() else { return };
+    let image = crate::media::iso9660::build_iso(
+        &[SessionEntry {
+            dir_name: "HOLIDAY".into(),
+            timestamp: SystemTime::now(),
+            files: vec![IsoFile {
+                name: "PHOTO.JPG".into(),
+                data: vec![1; 10],
+            }],
+        }],
+        0,
+    );
+    let mut disc = Disc::blank(PROFILE_BD_R);
+    disc.tracks.push(crate::media::emu::Track {
+        start: 0,
+        data: image,
+    });
+    rig.drive.eject();
+    rig.drive.insert(disc.clone());
+
+    let screen = rig.setup_until_disc();
+    assert!(screen.contains("UNRECOGNIZED DISC"), "{screen}");
+    rig.press('1');
+    rig.tick();
+    assert!(!rig.screen().contains("Select Operation"));
+    assert_eq!(rig.drive.disc(), disc);
+}
+
+#[test]
+fn init_root_works_beside_an_already_initialised_token() {
+    // `with_root` leaves its token behind in the shared store, so the second
+    // machine sees an initialised token before the free slot.
+    let Some((first, _)) = with_root() else {
+        return;
+    };
+    drop(first);
+    with_root().unwrap();
+}
+
+// ── Aborts and faults ────────────────────────────────────────────────────────
+
+#[test]
+fn escape_before_commit_leaves_no_trace() {
+    let Some((mut rig, cards)) = with_root() else {
+        return;
+    };
+    put_csr(&rig);
+    let before = rig.drive.disc();
+    for (op, prompt) in [
+        ('2', "Select certificate profile"),
+        ('3', "Revoke Certificate"),
+        ('4', "Sign and write CRL"),
+        ('5', "Re-key Shares"),
+        ('6', "Disc Migration"),
+        ('7', "Share Input"),
+    ] {
+        rig.on("Select Operation", op);
+        rig.wait(prompt);
+        rig.key(KeyCode::Esc);
+        rig.wait("Ceremony Aborted");
+        rig.key(KeyCode::Esc);
+        rig.on("Disc ready in", '1');
+    }
+    assert_eq!(rig.drive.disc(), before);
+
+    // The CA still works afterwards.
+    rig.sign_csr(&cards[..2]);
+    assert_disc_sound(&rig);
+}
+
+#[test]
+fn abort_at_quorum_records_the_attempt_and_nothing_else() {
+    let Some((mut rig, cards)) = with_root() else {
+        return;
+    };
+    rig.on("Select Operation", '4');
+    rig.on("Sign and write CRL", '1');
+    rig.wait("Share Input");
+    rig.key(KeyCode::Esc);
+    rig.wait("Ceremony Aborted");
+    assert_eq!(rig.session_kinds()[3..], ["intent"]);
+    assert_eq!(rig.events().last().unwrap(), "crl.intent");
+    assert!(!rig.shuttle_files().contains(&"root-crl-002.crl".into()));
+    assert_disc_sound(&rig);
+
+    // The next operation continues the same chain and reuses the number.
+    rig.key(KeyCode::Esc);
+    rig.on("Disc ready in", '1');
+    rig.on("Select Operation", '4');
+    rig.on("Sign and write CRL", '1');
+    rig.unlock(&cards[..2]);
+    rig.wait("CRL #2 written");
+    assert_disc_sound(&rig);
+}
+
+#[test]
+fn nothing_reaches_the_shuttle_when_the_record_burn_fails() {
+    let Some((mut rig, cards)) = with_root() else {
+        return;
+    };
+    let log_before = rig.shuttle_file("audit.log");
+    rig.on("Select Operation", '4');
+    rig.on("Sign and write CRL", '1');
+    rig.wait("Share Input");
+    rig.drive.set_faults(Faults {
+        fail_writes_after: Some(1),
+        ..Default::default()
+    });
+    rig.unlock(&cards[..2]);
+    rig.wait("Ceremony Aborted");
+    assert!(rig.screen().contains("Disc burn failed"));
+    assert!(!rig.shuttle_files().contains(&"root-crl-002.crl".into()));
+    assert_eq!(rig.shuttle_file("audit.log"), log_before);
+}
+
+#[test]
+fn pulled_shuttle_stops_export_after_the_disc_is_safe() {
+    let Some((mut rig, cards)) = with_root() else {
+        return;
+    };
+    rig.on("Select Operation", '4');
+    rig.on("Sign and write CRL", '1');
+    rig.enter_shares(&cards[..2]);
+    rig.wait("Clock Re-confirm");
+    rig.unmount_shuttle();
+    rig.press('1');
+    rig.wait("Ceremony Aborted");
+    assert!(rig.screen().contains("not an active mount"));
+    revoked(&rig, 2);
+    assert_disc_sound(&rig);
+    assert!(!rig.shuttle_files().contains(&"root-crl-002.crl".into()));
+}
+
+#[test]
+fn slow_verification_is_retried_on_request() {
+    let Some((mut rig, cards)) = with_root() else {
+        return;
+    };
+    rig.on("Select Operation", '4');
+    rig.on("Sign and write CRL", '1');
+    rig.enter_shares(&cards[..2]);
+    rig.wait("Clock Re-confirm");
+    rig.drive.set_faults(Faults {
+        stale_disc_info: 4,
+        ..Default::default()
+    });
+    rig.press('1');
+    rig.on("Post-burn verification failed", '1');
+    rig.wait("CRL #2 written");
+    assert_disc_sound(&rig);
+}

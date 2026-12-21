@@ -11,6 +11,8 @@ mod ceremony;
 mod components;
 mod disc;
 mod dispatch;
+#[cfg(test)]
+mod e2e;
 mod event;
 mod hardware;
 mod helpers;
