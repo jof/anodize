@@ -361,6 +361,18 @@ pub(crate) fn backfill_session(prior: &SessionEntry, new: &mut SessionEntry) {
     }
 }
 
+/// Carry forward every file on the disc into `new`, preferring the newest
+/// version of each.
+///
+/// Since the superset invariant the last session has everything, and this does
+/// what [`backfill_session`] does. v0.1.0 discs are not supersets: their last
+/// session may lack even `ROOT.CRT`, and this makes the next one whole again.
+pub(crate) fn backfill_from_all(prior: &[SessionEntry], new: &mut SessionEntry) {
+    for session in prior.iter().rev() {
+        backfill_session(session, new);
+    }
+}
+
 // ── Session write ─────────────────────────────────────────────────────────────
 
 /// Write a new TAO session to `dev`.
@@ -540,9 +552,7 @@ fn write_session_inner(
 
     // Enforce the superset invariant: carry forward any files from the
     // immediately preceding session that are missing from the new one.
-    if let Some(prev) = prior_sessions.last() {
-        backfill_session(prev, &mut new_session);
-    }
+    backfill_from_all(prior_sessions, &mut new_session);
 
     // Build ISO image in memory (all sessions including new one)
     step(progress, "Building ISO 9660 image…");

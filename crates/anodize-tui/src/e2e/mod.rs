@@ -5,4 +5,5 @@
 //! systemd mounts, and the ISO itself.
 
 mod ceremonies;
+mod compat;
 mod rig;

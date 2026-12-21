@@ -1,0 +1,16 @@
+[ca]
+common_name  = "Example Root CA"
+organization = "Example Corp"
+country      = "US"
+cdp_url      = "http://crl.example.com/root.crl"
+
+[hsm]
+backend     = "softhsm"
+token_label = "fixture-2026-06"
+key_label   = "root-key"
+key_spec    = "ecdsa-p384"
+
+[[cert_profiles]]
+name          = "sub-ca"
+validity_days = 1825
+path_len      = 0

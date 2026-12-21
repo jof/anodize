@@ -464,6 +464,12 @@ pub fn parse_iso(image: &[u8], lba_offset: u32) -> Result<Vec<SessionEntry>> {
     if pvd[0] != 0x01 || &pvd[1..6] != b"CD001" {
         bail!("sector 16 is not a Primary Volume Descriptor");
     }
+    // v0.1.0 stored addresses relative to the start of its own image. Its path
+    // table is then at 18 whatever the track, which no image burned at a later
+    // LBA with disc-absolute addresses can have.
+    let path_table_lba = u32::from_le_bytes(pvd[140..144].try_into().unwrap());
+    let lba_offset = if path_table_lba == 18 { 0 } else { lba_offset };
+
     // Root directory record is at bytes 156–189
     let root_lba_abs = u32::from_le_bytes(pvd[158..162].try_into().unwrap());
     let root_size = u32::from_le_bytes(pvd[166..170].try_into().unwrap()) as usize;
@@ -983,6 +989,13 @@ mod tests {
         let img2 = build_iso(&sessions, offset);
         let parsed2 = parse_iso(&img2, offset).expect("parse many-session ISO with offset");
         assert_eq!(parsed2.len(), n);
+    }
+
+    /// v0.1.0 burned every track with image-relative addresses.
+    #[test]
+    fn reads_relative_addresses_at_any_track_start() {
+        let img = build_iso(&many(3, 2), 0);
+        assert_eq!(parse_iso(&img, 11_744).unwrap().len(), 3);
     }
 
     #[test]

@@ -145,13 +145,11 @@ impl App {
                     // visible in the main panel, not just the status bar.
                     if !need_blank
                         && n > 0
-                        && !crate::helpers::disc_has_landing_pad(&self.disc.prior_sessions)
+                        && !crate::helpers::is_anodize_disc(&self.disc.prior_sessions)
                     {
                         self.disc.disc_error = Some(
-                            "Not a recognized anodize disc — no Track 1 landing pad found. \
-                             This disc has data but was not initialized by anodize. \
-                             Insert a blank disc to start a new ceremony, \
-                             or use Migrate to transfer from an existing anodize disc."
+                            "Not a recognized anodize disc: it has data, but no landing pad and no \
+                             audit log written by this program."
                                 .into(),
                         );
                         tracing::warn!(

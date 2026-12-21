@@ -105,6 +105,23 @@ pub fn disc_has_landing_pad(sessions: &[SessionEntry]) -> bool {
     })
 }
 
+/// True if this program wrote the disc: it carries the landing pad, or it has an
+/// intact audit log and a readable STATE.JSON. v0.1.0 did not write landing pads.
+pub fn is_anodize_disc(sessions: &[SessionEntry]) -> bool {
+    let has = |name: &str, ok: &dyn Fn(&[u8]) -> bool| {
+        sessions
+            .iter()
+            .flat_map(|s| &s.files)
+            .any(|f| f.name == name && ok(&f.data))
+    };
+    disc_has_landing_pad(sessions)
+        || (has("AUDIT.LOG", &|b| {
+            anodize_audit::verify_log_bytes(b).is_ok_and(|n| n > 0)
+        }) && has("STATE.JSON", &|b| {
+            anodize_config::state::SessionState::from_json(b).is_ok()
+        }))
+}
+
 /// Load ROOT.CRT DER bytes from the first session on disc that contains it.
 pub fn load_root_cert_der_from_sessions(sessions: &[SessionEntry]) -> Option<Vec<u8>> {
     sessions.iter().find_map(|s| {

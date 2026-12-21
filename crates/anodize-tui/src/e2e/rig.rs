@@ -9,7 +9,7 @@
 //! never reach into `App` state. What a ceremony *left behind* is checked by
 //! re-reading the disc and the shuttle directory.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
@@ -47,9 +47,51 @@ fn softhsm() -> Option<()> {
             let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                 .join("../../target/test-softhsm/anodize-tui");
             anodize_testkit::softhsm::fresh_store(&dir);
+            // SoftHSM2 reads the store once, so fixture tokens go in up front.
+            for name in fixture_names() {
+                copy_dir(&fixture_dir(&name).join("softhsm"), &dir.join("tokens"));
+            }
             true
         })
         .then_some(())
+}
+
+fn next_seq() -> u32 {
+    static SEQ: AtomicU32 = AtomicU32::new(0);
+    SEQ.fetch_add(1, Ordering::Relaxed)
+}
+
+fn fixtures_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
+}
+
+pub fn fixture_dir(name: &str) -> PathBuf {
+    fixtures_root().join(name)
+}
+
+/// Every release with a fixture.
+pub fn fixture_names() -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(fixtures_root())
+        .unwrap()
+        .map(|e| e.unwrap())
+        .filter(|e| e.path().is_dir())
+        .map(|e| e.file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap() {
+        let e = e.unwrap();
+        let dest = to.join(e.file_name());
+        if e.path().is_dir() {
+            copy_dir(&e.path(), &dest);
+        } else {
+            std::fs::copy(e.path(), dest).unwrap();
+        }
+    }
 }
 
 pub struct Rig {
@@ -69,8 +111,7 @@ impl Rig {
     pub fn new() -> Option<Self> {
         let hsm = hsm_lock();
         softhsm()?;
-        static SEQ: AtomicU32 = AtomicU32::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let n = next_seq();
         let label = format!("rig-{}-{n}", std::process::id());
         Some(Self::with_profile(
             hsm,
@@ -78,6 +119,24 @@ impl Rig {
             label.clone(),
             &profile_toml(&label),
         ))
+    }
+
+    /// The machine a release left behind: its disc, HSM token and shuttle, and
+    /// the share cards its custodians kept. See `tests/fixtures/README.md`.
+    pub fn from_fixture(name: &str) -> Option<(Self, Vec<Card>)> {
+        let hsm = hsm_lock();
+        softhsm()?;
+        let dir = fixture_dir(name);
+        let profile = std::fs::read_to_string(dir.join("shuttle/profile.toml")).unwrap();
+        let rig = Self::with_profile(hsm, next_seq(), format!("fixture-{name}"), &profile);
+        rig.drive.eject();
+        rig.drive.insert(Disc::load(&dir.join("disc")).unwrap());
+        let shares = std::fs::read_to_string(dir.join("shares.txt")).unwrap();
+        let cards = shares
+            .lines()
+            .map(|l| l.split(' ').map(String::from).collect())
+            .collect();
+        Some((rig, cards))
     }
 
     fn with_profile(

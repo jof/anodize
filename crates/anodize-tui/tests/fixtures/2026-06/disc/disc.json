@@ -1,0 +1,46 @@
+{
+  "finalized": false,
+  "profile": 65,
+  "tracks": [
+    {
+      "sectors": 300,
+      "start": 0
+    },
+    {
+      "sectors": 300,
+      "start": 320
+    },
+    {
+      "sectors": 300,
+      "start": 640
+    },
+    {
+      "sectors": 300,
+      "start": 960
+    },
+    {
+      "sectors": 300,
+      "start": 1280
+    },
+    {
+      "sectors": 300,
+      "start": 1600
+    },
+    {
+      "sectors": 300,
+      "start": 1920
+    },
+    {
+      "sectors": 300,
+      "start": 2240
+    },
+    {
+      "sectors": 300,
+      "start": 2560
+    },
+    {
+      "sectors": 300,
+      "start": 2880
+    }
+  ]
+}

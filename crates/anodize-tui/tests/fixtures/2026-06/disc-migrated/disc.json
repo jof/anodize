@@ -1,0 +1,10 @@
+{
+  "finalized": false,
+  "profile": 65,
+  "tracks": [
+    {
+      "sectors": 300,
+      "start": 0
+    }
+  ]
+}

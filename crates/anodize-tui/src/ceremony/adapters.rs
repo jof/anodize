@@ -674,14 +674,12 @@ impl<'a> DiscArchive<'a> {
     }
 }
 
-/// Return `session` as it will be persisted to disc: the immediately preceding
+/// Return `session` as it will be persisted to disc: every earlier
 /// session's files carried forward (the superset invariant). The burned image
 /// and the prior retained for the next burn MUST both derive from this value —
 /// see [`DiscArchive::burn`].
 fn superset_session(prior_sessions: &[SessionEntry], mut session: SessionEntry) -> SessionEntry {
-    if let Some(prev) = prior_sessions.last() {
-        media::backfill_session(prev, &mut session);
-    }
+    media::backfill_from_all(prior_sessions, &mut session);
     session
 }
 

@@ -1,0 +1,22 @@
+{
+  "finalized": false,
+  "profile": 65,
+  "tracks": [
+    {
+      "sectors": 300,
+      "start": 0
+    },
+    {
+      "sectors": 300,
+      "start": 320
+    },
+    {
+      "sectors": 300,
+      "start": 640
+    },
+    {
+      "sectors": 300,
+      "start": 960
+    }
+  ]
+}

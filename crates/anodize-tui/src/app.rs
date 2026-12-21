@@ -495,10 +495,6 @@ impl App {
 
         let chain_ok = verify_audit_chain(sessions);
         let session_count = sessions.len();
-        let total_bytes: u64 = sessions
-            .last()
-            .map(|s| s.files.iter().map(|f| f.data.len() as u64).sum())
-            .unwrap_or(0);
         let source_fingerprint = sessions
             .last()
             .and_then(|s| s.files.iter().find(|f| f.name == "AUDIT.LOG"))
@@ -510,18 +506,17 @@ impl App {
                     .and_then(|line| serde_json::from_slice::<serde_json::Value>(line).ok())
                     .and_then(|v| v.get("entry_hash")?.as_str().map(String::from))
             });
-        let files: Vec<MigrationFile> = sessions
-            .last()
-            .map(|s| {
-                s.files
-                    .iter()
-                    .map(|f| MigrationFile {
-                        name: f.name.clone(),
-                        data: f.data.clone(),
-                    })
-                    .collect()
+        let mut newest = sessions[sessions.len() - 1].clone();
+        crate::media::backfill_from_all(sessions, &mut newest);
+        let files: Vec<MigrationFile> = newest
+            .files
+            .into_iter()
+            .map(|f| MigrationFile {
+                name: f.name,
+                data: f.data,
             })
-            .unwrap_or_default();
+            .collect();
+        let total_bytes: u64 = files.iter().map(|f| f.data.len() as u64).sum();
 
         let sss = self
             .disc
@@ -1103,15 +1098,13 @@ impl App {
                         // Blank disc → initialize it as an anodize audit disc by
                         // writing the Track 1 landing pad, then restart setup.
                         self.start_landing_pad();
-                    } else if crate::helpers::disc_has_landing_pad(&self.disc.prior_sessions) {
+                    } else if crate::helpers::is_anodize_disc(&self.disc.prior_sessions) {
                         // Recognized anodize disc → proceed into the operation menu.
                         self.update(Action::SetupComplete);
                     } else {
-                        // Strict: refuse a disc that has sessions but no landing pad.
-                        let msg = "Not a recognized anodize disc — no Track 1 landing pad found. \
-                             This disc has data but was not initialized by anodize. \
-                             Insert a blank disc to start a new ceremony, \
-                             or use Migrate to transfer from an existing anodize disc.";
+                        // Strict: refuse a disc that has sessions we did not write.
+                        let msg = "Not a recognized anodize disc: it has data, but no landing pad and no \
+                             audit log written by this program.";
                         self.disc.disc_error = Some(msg.into());
                         self.set_status(
                             "Disc rejected: not a recognized anodize disc. See details above.",

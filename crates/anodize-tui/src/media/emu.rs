@@ -102,7 +102,7 @@ impl Disc {
 
     // ── Fixture format ───────────────────────────────────────────────────────
 
-    /// Save as `disc.json` (media type and track table) plus `sectors.bin`
+    /// Save as `disc.json` (media type and track table) plus `sectors.dat`
     /// (every sector that is not all zeros, as big-endian LBA then 2048 bytes).
     pub fn save(&self, dir: &Path) -> Result<()> {
         assert!(self.open.is_none(), "cannot save a half-written disc");
@@ -124,7 +124,7 @@ impl Disc {
                 .collect::<Vec<_>>(),
         });
         std::fs::write(dir.join("disc.json"), serde_json::to_vec_pretty(&meta)?)?;
-        std::fs::write(dir.join("sectors.bin"), sectors)?;
+        std::fs::write(dir.join("sectors.dat"), sectors)?;
         Ok(())
     }
 
@@ -143,7 +143,7 @@ impl Disc {
                 data: vec![0; num(&t["sectors"])? as usize * SECTOR],
             });
         }
-        for rec in std::fs::read(dir.join("sectors.bin"))?.chunks(4 + SECTOR) {
+        for rec in std::fs::read(dir.join("sectors.dat"))?.chunks(4 + SECTOR) {
             let lba = u32::from_be_bytes(rec[..4].try_into()?);
             let t = disc
                 .tracks
