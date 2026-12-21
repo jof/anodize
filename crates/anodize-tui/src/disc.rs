@@ -63,6 +63,11 @@ impl DiscContext {
         Some(format!("{file} on the disc cannot be used"))
     }
 
+    /// No operation fits on the disc any more: it takes an intent and a record.
+    pub fn is_full(&self) -> bool {
+        self.sessions_remaining.is_some_and(|r| r < 2)
+    }
+
     /// Going on without the newest session is possible: there is an older one
     /// to go on from.
     pub fn can_give_up_newest(&self) -> bool {

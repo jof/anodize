@@ -1207,6 +1207,12 @@ impl App {
                 let reason = self.disc.stop_reason().unwrap_or_default();
                 self.set_status(format!("Not now: {reason}. See [F1] Setup."));
             }
+            Action::SelectOperation(op)
+                if self.disc.is_full()
+                    && !matches!(op, Operation::ValidateDisc | Operation::MigrateDisc) =>
+            {
+                self.set_status("The disc is full. Move the CA to a new disc first, with [6].");
+            }
             Action::ConfirmDisc if self.disc.stop_reason().is_some() => {
                 let reason = self.disc.stop_reason().unwrap_or_default();
                 self.set_status(format!("This disc cannot be used: {reason}."));
@@ -1217,13 +1223,7 @@ impl App {
                 }
             }
             Action::ConfirmDisc => {
-                let ready = self.disc.optical_dev.is_some()
-                    && self
-                        .disc
-                        .sessions_remaining
-                        .map(|r| r >= 2)
-                        .unwrap_or(false);
-                if ready {
+                if self.disc.optical_dev.is_some() {
                     if self.disc.prior_sessions.is_empty() {
                         // Blank disc → initialize it as an anodize audit disc by
                         // writing the Track 1 landing pad, then restart setup.

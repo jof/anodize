@@ -323,6 +323,68 @@ fn migrate_copies_everything_and_the_ca_carries_on() {
     assert_disc_sound(&rig);
 }
 
+/// Add sessions to the disc until it has `n`. They repeat the files of the
+/// newest one, but not the earlier sessions, which would take gigabytes.
+fn fill_disc(rig: &Rig, n: usize) {
+    let newest = rig.sessions().pop().unwrap();
+    let mut disc = rig.drive.eject();
+    let (date, rest) = newest.dir_name.split_once('_').unwrap();
+    let nanos: u32 = rest[..9].parse().unwrap();
+    for i in 1.. {
+        if disc.tracks.len() == n {
+            break;
+        }
+        let mut session = newest.clone();
+        session.dir_name = format!("{date}_{:09}Z-record", nanos + i);
+        let last = disc.tracks.last().unwrap();
+        let sectors = last.data.len().div_ceil(crate::media::iso9660::SECTOR);
+        let start = last.start + sectors as u32;
+        let data = crate::media::iso9660::build_iso(&[session], start);
+        disc.tracks.push(crate::media::emu::Track { start, data });
+    }
+    rig.drive.insert(disc);
+}
+
+/// The last ceremony that fits on a BD-R, and the way to the next disc.
+#[test]
+fn a_disc_can_be_filled_up_and_then_migrated() {
+    let Some((mut rig, cards)) = with_root() else {
+        return;
+    };
+    fill_disc(&rig, 253);
+    rig.reboot();
+    let screen = rig.setup_until_disc();
+    assert!(screen.contains("only 2 sessions are left"), "{screen}");
+    rig.press('1');
+    rig.issue_crl(&cards[..2]);
+    assert_eq!(rig.drive.disc().tracks.len(), 255);
+    assert_eq!(rig.state().crl_number, 2);
+
+    // Nothing more fits, but the CA is not stuck on the disc.
+    rig.key(KeyCode::Esc);
+    let screen = rig.wait("Disc ready in");
+    assert!(screen.contains("THIS DISC IS FULL"), "{screen}");
+    rig.press('1');
+    rig.on("Select Operation", '4');
+    assert!(rig.screen().contains("The disc is full. Move the CA"));
+    assert_eq!(rig.drive.disc().tracks.len(), 255);
+
+    rig.press('6');
+    rig.on("Disc Migration", '1');
+    rig.wait("Swap Disc");
+    rig.drive.eject();
+    rig.drive.insert(Disc::blank(PROFILE_BD_R));
+    rig.press('1');
+    rig.wait("Disc migrated");
+    // The new disc has all the old directories, but in a single session.
+    rig.key(KeyCode::Esc);
+    rig.wait("254 sessions remaining");
+    rig.press('1');
+    rig.issue_crl(&cards[..2]);
+    assert_eq!(rig.state().crl_number, 3);
+    assert_disc_sound(&rig);
+}
+
 #[test]
 fn slow_verification_after_migration_can_be_retried() {
     let Some((mut rig, _)) = with_root() else {

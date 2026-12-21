@@ -117,14 +117,6 @@ impl App {
                         ));
                         continue;
                     }
-                    if !need_blank && remaining < 2 {
-                        self.set_status(format!(
-                            "Disc in {} is full ({cap_summary}). \
-                             Need 2 sessions for WAL. Insert a new disc.",
-                            dev.display()
-                        ));
-                        continue;
-                    }
                     self.disc.optical_dev = Some(dev.clone());
                     self.hw.disc_state =
                         HwState::Present(format!("{} ({cap_summary})", dev.display()));

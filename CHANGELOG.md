@@ -39,6 +39,7 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   how far it emptied each HSM's log.
 - Key Backup turns on the permanent audit log on both YubiHSMs, also on spares
   that are already in use.
+- Setup says so when a disc is nearly full.
 - Disc Sync writes the next session only when the drive has confirmed the one
   before it, and offers to check again if it has not.
 - Setup stops at a disc whose newest `STATE.JSON` or `REVOKED.TOML` cannot be
@@ -62,6 +63,8 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - Re-key always failed on a CA with an HSM in its fleet.
 - A revoked serial with an odd number of digits was silently left out of CRLs,
   and `keyCompromise` was recorded as "unspecified".
+- The last operation that fits on a BD-R could never be confirmed.
+- A full disc was refused, so the CA on it could not be moved to a new one.
 - Disc Sync refused every current disc.
 - Disc Sync went on, and reported success, after a failed verification.
 - After a failed verification, retrying could pass without checking enough, or

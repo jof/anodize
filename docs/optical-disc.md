@@ -83,7 +83,7 @@ All disc I/O lives in `crates/anodize-tui/src/media/`:
 | DVD-R | 254 |
 | BD-R / M-Disc | 255 |
 
-The disc capacity guard requires at least **2 sessions remaining** before any key operation begins (one for intent, one for record).
+The disc capacity guard requires at least **2 sessions remaining** before any key operation begins (one for intent, one for record). A disc with less room can still be validated and migrated. Setup asks for a new disc when fewer than 20 sessions are left.
 
 Minimum ISO image size is **300 sectors** (614 KiB). Images are zero-padded to this minimum for DVD-R SAO compatibility.
 

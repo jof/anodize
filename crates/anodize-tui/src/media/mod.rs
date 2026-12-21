@@ -422,10 +422,11 @@ pub fn scan_disc(dev: &Path) -> Result<DiscScan, String> {
         );
     }
 
-    // Capacity — derive used count from actually-parsed sessions. Bad tracks
-    // take up room as well.
+    // Capacity — the medium limits its own sessions, which are the tracks,
+    // readable or not. A track can hold any number of session directories:
+    // after a migration the first one has all those of the old disc.
     let max = max_sessions_for_profile(profile);
-    let used = sessions.len().max(recorded_tracks) as u16;
+    let used = info.sessions.max(recorded_tracks as u16);
     let remaining = max.saturating_sub(used);
     let name = profile_name(profile);
     let capacity_summary = format!("{name}: {used} used, {remaining} remaining (max {max})");

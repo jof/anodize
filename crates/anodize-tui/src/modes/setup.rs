@@ -213,6 +213,7 @@ impl SetupMode {
                             lines.push(format!("  Note: {}", bad.describe()));
                         }
                         lines.push(String::new());
+                        lines.extend(room_lines(&app.disc));
                         lines.push("  [1]  Confirm disc and select operation".into());
                     }
                     lines.push("  [Ctrl+C]  Quit".into());
@@ -232,6 +233,30 @@ impl SetupMode {
             .wrap(Wrap { trim: false })
             .scroll((app.content_scroll, 0));
         frame.render_widget(para, area);
+    }
+}
+
+/// Fewer free sessions than this, and the operator should plan for a new disc.
+/// An operation takes 2 of them, and up to 5 for a Re-key.
+const PLENTY_OF_SESSIONS: u16 = 20;
+
+/// What to do about a disc that is full, or soon will be.
+fn room_lines(disc: &crate::disc::DiscContext) -> Vec<String> {
+    match disc.sessions_remaining {
+        _ if disc.prior_sessions.is_empty() => vec![],
+        _ if disc.is_full() => vec![
+            "  THIS DISC IS FULL. Validate Disc and Migrate Disc still work.".into(),
+            "  Get a blank disc ready, and use Migrate Disc to move the CA to it.".into(),
+            String::new(),
+        ],
+        Some(left) if left < PLENTY_OF_SESSIONS => vec![
+            format!(
+                "  Note: only {left} sessions are left on this disc. An operation takes 2 to 5."
+            ),
+            "  Move the CA to a new disc soon, with Migrate Disc.".into(),
+            String::new(),
+        ],
+        _ => vec![],
     }
 }
 

@@ -836,7 +836,7 @@ impl Archive for DiscArchive<'_> {
     fn commit_intent(&mut self, event: IntentEvent) -> Result<IntentCommitted, Abort> {
         if self.sessions_remaining.map(|r| r < 2).unwrap_or(false) {
             return Err(Abort::new(
-                "Disc full \u{2014} cannot write intent session. Insert a new disc.",
+                "Disc full \u{2014} cannot write intent session. Migrate to a new disc first.",
             ));
         }
         self.bridge

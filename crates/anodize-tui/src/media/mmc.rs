@@ -36,6 +36,18 @@ pub struct DiscInfo {
     pub free_blocks: u32,
 }
 
+/// The number of complete sessions, from the two bytes of the drive's count.
+///
+/// MMC includes the incomplete/empty "next" session in the count for
+/// non-finalized discs. So a BD-R with its 255 sessions counts 256.
+fn complete_sessions(status: DiscStatus, low: u8, high: u8) -> u16 {
+    let counted = u16::from_be_bytes([high, low]);
+    match status {
+        DiscStatus::Complete => counted,
+        _ => counted.saturating_sub(1),
+    }
+}
+
 /// READ DISC INFORMATION (0x51).
 pub fn read_disc_info(dev: &SgDev) -> Result<DiscInfo> {
     let cdb: [u8; 10] = [0x51, 0x00, 0, 0, 0, 0, 0, 0, 34, 0];
@@ -52,19 +64,8 @@ pub fn read_disc_info(dev: &SgDev) -> Result<DiscInfo> {
         x => DiscStatus::Other(x),
     };
     let first_track = buf[3];
-    let sessions_lo = buf[4];
     let last_track_l = buf[6];
-    let raw_sessions = if n >= 35 {
-        (buf[9] as u16) << 8 | sessions_lo as u16
-    } else {
-        sessions_lo as u16
-    };
-    // MMC includes the incomplete/empty "next" session in the count for
-    // non-finalized discs.  Subtract it so `sessions` = complete sessions only.
-    let sessions = match disc_status {
-        DiscStatus::Complete => raw_sessions,
-        _ => raw_sessions.saturating_sub(1),
-    };
+    let sessions = complete_sessions(disc_status, buf[4], buf[9]);
 
     // Last Session Lead-in Start Address / Next Writable Address
     // Bytes 17–20: last session lead-in start (LBA for this session's NWA context)
@@ -497,5 +498,27 @@ pub fn profile_name(profile: u16) -> &'static str {
         0x51 => "HD DVD-R",
         0x00 => "no disc",
         _ => "unknown media",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sessions_are_counted_past_one_byte() {
+        use DiscStatus::{Blank, Complete, Incomplete};
+        for (status, counted, want) in [
+            (Blank, 1u16, 0),
+            (Blank, 0, 0),
+            (Incomplete, 2, 1),
+            (Incomplete, 255, 254),
+            (Incomplete, 256, 255),
+            (Complete, 255, 255),
+            (Complete, 257, 257),
+        ] {
+            let [high, low] = counted.to_be_bytes();
+            assert_eq!(complete_sessions(status, low, high), want, "{counted}");
+        }
     }
 }
