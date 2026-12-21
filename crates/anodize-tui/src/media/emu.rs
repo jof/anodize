@@ -392,7 +392,7 @@ fn disc_info(disc: &Disc, closed: usize, last_track_excludes_open: bool) -> [u8;
     b[1] = 32;
     b[2] = match (disc.finalized, closed) {
         (true, _) => 2,
-        (false, 0) => 0,
+        (false, 0) if disc.open.is_none() => 0,
         (false, _) => 1,
     };
     // An appendable disc counts the empty session still to be written.
@@ -427,6 +427,7 @@ fn track_info(disc: &Disc, track: u32) -> Result<[u8; 36], Sense> {
     }
     // The open track.
     let start = disc.open.as_ref().map_or(disc.nwa(), |t| t.start);
+    let recorded = disc.open.as_ref().map_or(0, Track::sectors);
     if disc.open.is_none() {
         b[6] |= 0x40; // blank
     }
@@ -435,7 +436,8 @@ fn track_info(disc: &Disc, track: u32) -> Result<[u8; 36], Sense> {
     b[8..12].copy_from_slice(&start.to_be_bytes());
     b[12..16].copy_from_slice(&disc.nwa().to_be_bytes());
     b[16..20].copy_from_slice(&free.to_be_bytes());
-    b[24..28].copy_from_slice(&free.to_be_bytes());
+    // As on real drives, an open track is as large as it could still become.
+    b[24..28].copy_from_slice(&(recorded + free).to_be_bytes());
     Ok(b)
 }
 

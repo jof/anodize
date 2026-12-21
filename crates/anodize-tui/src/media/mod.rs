@@ -42,7 +42,7 @@ use anyhow::{Context, Result};
 use mmc::{
     close_track_session, get_current_profile, max_sessions_for_profile, profile_is_cd,
     profile_is_rewritable, profile_name, read_disc_info, read_sectors, read_track_info,
-    reserve_track, resolve_nwa, send_opc, set_write_parameters, synchronize_cache,
+    reserve_track, resolve_open_track, send_opc, set_write_parameters, synchronize_cache,
     wait_drive_ready, write_sectors, CloseTarget, DiscStatus, MultiSession, WriteParams, WriteType,
 };
 use sgdev::{SgDev, CDS_DISC_OK};
@@ -256,7 +256,13 @@ pub fn scan_disc(dev: &Path) -> Result<DiscScan, String> {
         // before the data area.  DVD and BD do not have pregaps.  Only
         // attempt the pregap-skip probe on CD profiles to avoid issuing
         // a wasteful (and potentially confusing) extra READ on BD/DVD.
-        let data_sectors = track.size_sectors.max(1) as usize;
+        // A track that was never closed reports the rest of the disc as its size;
+        // only what lies before the next writable address was recorded.
+        let data_sectors = if track.nwa > track.start_lba {
+            track.size_sectors.min(track.nwa - track.start_lba).max(1)
+        } else {
+            track.size_sectors.max(1)
+        } as usize;
         let candidates: &[(u32, usize)] = if track.start_lba >= 0x8000_0000 {
             // Negative LBA (e.g. -150): data starts at absolute LBA 0
             let gap = 0u32.wrapping_sub(track.start_lba);
@@ -440,7 +446,7 @@ fn write_session_inner(
     // Verify disc is appendable
     step(progress, format!("Reading disc info ({media_name})…"));
     tracing::info!("write_session_inner: reading disc info");
-    let info = read_disc_info(&sg).context("READ DISC INFORMATION")?;
+    let mut info = read_disc_info(&sg).context("READ DISC INFORMATION")?;
     if !info.status.is_appendable() {
         anyhow::bail!("disc is not appendable (status={:?})", info.status);
     }
@@ -464,7 +470,32 @@ fn write_session_inner(
     // query by last_track_l (primary), 0xFF invisible track (fallback),
     // then validate the result.
     step(progress, "Resolving next writable address…");
-    let nwa = resolve_nwa(&sg, &info).context("NWA resolution")?;
+    let mut open = resolve_open_track(&sg, &info).context("NWA resolution")?;
+    if open.unfinished {
+        // An earlier burn died partway. Writing on would put two images in one
+        // track, and readers would only ever find the dead one at its start.
+        // Close it off so this session gets a track of its own.
+        step(
+            progress,
+            "Closing unfinished track left by an interrupted burn…",
+        );
+        tracing::warn!(
+            nwa = open.nwa,
+            "write_session_inner: unfinished track found"
+        );
+        let closed = close_track_session(&sg, CloseTarget::Track)
+            .and_then(|()| close_track_session(&sg, CloseTarget::Session))
+            .and_then(|()| wait_drive_ready(&sg, std::time::Duration::from_secs(120)));
+        if let Err(e) = closed {
+            // Appending to the track still preserves the data: the next session
+            // after this one carries it forward.
+            tracing::warn!("cannot close the unfinished track, appending to it: {e:#}");
+            step(progress, "Drive refused; appending to the unfinished track");
+        }
+        info = read_disc_info(&sg).context("READ DISC INFORMATION")?;
+        open = resolve_open_track(&sg, &info).context("NWA resolution")?;
+    }
+    let nwa = open.nwa;
     step(
         progress,
         format!("Disc OK — {} session(s), NWA={nwa}", info.sessions),

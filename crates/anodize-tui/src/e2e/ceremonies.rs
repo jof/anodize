@@ -557,6 +557,47 @@ fn nothing_reaches_the_shuttle_when_the_record_burn_fails() {
     assert_eq!(rig.shuttle_file("audit.log"), log_before);
 }
 
+/// A burn dies after `chunks` 64 KiB writes; power off, power on, try again.
+fn recover_from_half_written_intent(chunks: u32, readable: usize) {
+    let Some((mut rig, cards)) = with_root() else {
+        return;
+    };
+    let before = rig.sessions().len();
+    rig.on("Select Operation", '4');
+    rig.drive.set_faults(Faults {
+        fail_writes_after: Some(chunks),
+        ..Default::default()
+    });
+    rig.on("Sign and write CRL", '1');
+    rig.wait("Ceremony Aborted");
+    assert!(rig.screen().contains("Disc burn failed"));
+
+    rig.drive.set_faults(Faults::default());
+    rig.reboot();
+    rig.setup();
+    assert_eq!(rig.sessions().len(), before + readable);
+
+    // The new intent must be on the disc as soon as it is burned.
+    rig.on("Select Operation", '4');
+    rig.on("Sign and write CRL", '1');
+    rig.wait("Share Input");
+    assert_eq!(rig.sessions().len(), before + readable + 1);
+    rig.unlock(&cards[..2]);
+    rig.wait("CRL #2 written");
+    assert_eq!(rig.sessions().len(), before + readable + 2);
+    assert_disc_sound(&rig);
+}
+
+#[test]
+fn recovers_from_a_burn_cut_off_inside_the_files() {
+    recover_from_half_written_intent(1, 0);
+}
+
+#[test]
+fn recovers_from_a_burn_cut_off_after_the_files() {
+    recover_from_half_written_intent(5, 1);
+}
+
 #[test]
 fn pulled_shuttle_stops_export_after_the_disc_is_safe() {
     let Some((mut rig, cards)) = with_root() else {

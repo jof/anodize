@@ -160,6 +160,15 @@ pub fn wait_drive_ready(dev: &SgDev, timeout: std::time::Duration) -> Result<()>
 
 // ── NWA resolution ───────────────────────────────────────────────────────────
 
+/// The track that the next WRITE(10) goes to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OpenTrack {
+    /// Next writable address.
+    pub nwa: u32,
+    /// The track already holds data: an earlier burn died before closing it.
+    pub unfinished: bool,
+}
+
 /// Resolve the Next Writable Address for the next session.
 ///
 /// Strategy (mirrors libburn — never assumes 0xFF support):
@@ -173,9 +182,14 @@ pub fn wait_drive_ready(dev: &SgDev, timeout: std::time::Duration) -> Result<()>
 ///     c. Track 0xFF ("invisible track"): some CD-R era drives support this
 ///     per Feature 0021h.  USB bridge chipsets often reject it.
 ///  3. Bail if no candidate yields NWA > 0.
-pub fn resolve_nwa(dev: &SgDev, info: &DiscInfo) -> Result<u32> {
+///
+/// Returns the open track that will receive the next write.
+pub fn resolve_open_track(dev: &SgDev, info: &DiscInfo) -> Result<OpenTrack> {
     if info.status == DiscStatus::Blank {
-        return Ok(0);
+        return Ok(OpenTrack {
+            nwa: 0,
+            unfinished: false,
+        });
     }
 
     // Try candidate tracks in order.  For each, accept the first one that
@@ -192,7 +206,10 @@ pub fn resolve_nwa(dev: &SgDev, info: &DiscInfo) -> Result<u32> {
         match read_track_info(dev, track) {
             Ok(t) if t.nwa > 0 => {
                 tracing::info!(track, nwa = t.nwa, "resolve_nwa: accepted");
-                return Ok(t.nwa);
+                return Ok(OpenTrack {
+                    nwa: t.nwa,
+                    unfinished: !t.blank && t.nwa > t.start_lba,
+                });
             }
             Ok(t) => {
                 tracing::debug!(
