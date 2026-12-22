@@ -30,8 +30,10 @@ pub struct DiscInfo {
     #[allow(dead_code)]
     pub first_track: u8,
     pub last_track_l: u8,
+    /// Last Session Lead-in Start Address (bytes 16–19). This is not a next
+    /// writable address: READ DISC INFORMATION has none. Use `resolve_nwa`.
     #[allow(dead_code)]
-    pub nwa: u32, // Last Session Lead-In Start Address (not a reliable NWA — use resolve_nwa)
+    pub last_lead_in: u32,
     #[allow(dead_code)]
     pub free_blocks: u32,
 }
@@ -53,6 +55,12 @@ pub fn read_disc_info(dev: &SgDev) -> Result<DiscInfo> {
     let cdb: [u8; 10] = [0x51, 0x00, 0, 0, 0, 0, 0, 0, 34, 0];
     let mut buf = [0u8; 34];
     let n = dev.cdb_in(&cdb, &mut buf, 5_000)?;
+    parse_disc_info(&buf[..n.min(buf.len())])
+}
+
+/// The fields of a READ DISC INFORMATION reply (MMC-6 §6.22) that are used.
+fn parse_disc_info(buf: &[u8]) -> Result<DiscInfo> {
+    let n = buf.len();
     if n < 22 {
         bail!("READ DISC INFORMATION returned too few bytes: {n}");
     }
@@ -67,18 +75,16 @@ pub fn read_disc_info(dev: &SgDev) -> Result<DiscInfo> {
     let last_track_l = buf[6];
     let sessions = complete_sessions(disc_status, buf[4], buf[9]);
 
-    // Last Session Lead-in Start Address / Next Writable Address
-    // Bytes 17–20: last session lead-in start (LBA for this session's NWA context)
-    // Bytes 21–24: last session lead-out start
-    // For the NWA we use READ TRACK INFORMATION per track; here provide a best-effort.
-    let nwa = u32::from_be_bytes([buf[17], buf[18], buf[19], buf[20]]);
+    // Bytes 16–19 are the last session's lead-in start; 20–23 are the last
+    // possible lead-out start.
+    let last_lead_in = u32::from_be_bytes([buf[16], buf[17], buf[18], buf[19]]);
 
     Ok(DiscInfo {
         status: disc_status,
         sessions,
         first_track,
         last_track_l,
-        nwa,
+        last_lead_in,
         free_blocks: 0, // filled by caller if needed
     })
 }
@@ -504,6 +510,32 @@ pub fn profile_name(profile: u16) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What cdemu's virtual BD-R replied with five sessions burned.
+    const CDEMU_FIVE_SESSIONS: [u8; 34] = [
+        0x00, 0x20, 0x01, 0x01, 0x06, 0x06, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, //
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x9b, 0x19, 0x0f, //
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ];
+
+    #[test]
+    fn disc_information_is_read_from_its_own_bytes() {
+        let info = parse_disc_info(&CDEMU_FIVE_SESSIONS).unwrap();
+        assert!(matches!(info.status, DiscStatus::Incomplete));
+        assert_eq!(info.sessions, 5);
+        assert_eq!(info.first_track, 1);
+        assert_eq!(info.last_track_l, 6);
+        // Bytes 16–19 alone; bytes 17–20 would give 0x0002_0000.
+        assert_eq!(info.last_lead_in, 0x200);
+    }
+
+    #[test]
+    fn a_short_disc_information_reply() {
+        let info = parse_disc_info(&CDEMU_FIVE_SESSIONS[..22]).unwrap();
+        assert_eq!(info.sessions, 5);
+        assert_eq!(info.last_lead_in, 0x200);
+        assert!(parse_disc_info(&CDEMU_FIVE_SESSIONS[..21]).is_err());
+    }
 
     #[test]
     fn sessions_are_counted_past_one_byte() {
