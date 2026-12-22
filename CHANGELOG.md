@@ -50,6 +50,7 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed
 
+- The operation menu called a new disc with only its landing pad a legacy disc.
 - A session that could not be read was skipped without telling anybody. If it was
   the newest, its revocations were forgotten, and the next CRL reused its number.
 - A `STATE.JSON` or `REVOKED.TOML` that could not be parsed was silently replaced

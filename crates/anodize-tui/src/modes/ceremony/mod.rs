@@ -87,6 +87,8 @@ impl CeremonyMode {
                 state.sss.total,
                 names.join(", ")
             )
+        } else if !crate::helpers::disc_has_ca(&app.disc.prior_sessions) {
+            "  No CA on this disc yet. [1] creates one.".into()
         } else if n_sessions > 0 {
             "  STATE.JSON: not found (legacy disc)".into()
         } else {

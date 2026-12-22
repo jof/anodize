@@ -77,6 +77,20 @@ pub(super) fn assert_disc_sound(rig: &Rig) {
 
 // ── InitRoot and SignCsr ─────────────────────────────────────────────────────
 
+/// A disc with only its landing pad is new, not one of an old release.
+#[test]
+fn the_menu_says_when_a_disc_has_no_ca_yet() {
+    let Some(mut rig) = Rig::new() else { return };
+    rig.setup_blank_disc();
+    let menu = rig.wait("Select Operation");
+    assert!(menu.contains("No CA on this disc yet"), "{menu}");
+    assert!(!menu.contains("legacy"), "{menu}");
+    rig.init_root(&["Alice", "Bob"], 2);
+    rig.back_to_menu();
+    let menu = rig.screen();
+    assert!(menu.contains("STATE.JSON: v1, 2/2 SSS"), "{menu}");
+}
+
 #[test]
 fn init_root_leaves_a_verifiable_ca() {
     let Some((rig, _)) = with_root() else { return };
