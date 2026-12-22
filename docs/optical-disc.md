@@ -216,7 +216,7 @@ In dev builds, optical disc writes go through cdemu SCSI generic passthrough, ex
 - **First boot**: creates a blank BD-R via `DeviceCreateBlank`
 - **Subsequent boots**: loads the existing image via `DeviceLoad`, preserving all prior session data
 
-A loaded disc must have the track addresses that it was burned with. cdemu lays loaded ISO images out as a CD, with a 150-sector pregap before each session, which a BD-R does not have; `nix/cdemu-bdr-layout.patch` takes it out again. Without it, only the first session can be read after a reboot.
+A loaded disc must have the sessions and track addresses that it was burned with. The dev ISO therefore builds both cdemu-daemon and libmirage from the fork named in `flake.nix` (`jof/cdemu`, branch `anodize`). Stock libmirage puts all images of a disc into one session, and lays them out as a CD, with a 150-sector pregap before each session, which a BD-R does not have. Then only the first session can be read after a reboot, and the drive reports one session.
 
 `DeviceUnload` only asks for the disc to be ejected. Wait until `DeviceGetStatus` reports an empty drive before you go on: cdemu crashes if the disc leaves during a write.
 

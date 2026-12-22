@@ -3,11 +3,11 @@
     "cdemu-src": {
       "flake": false,
       "locked": {
-        "lastModified": 1778197646,
-        "narHash": "sha256-7ibiq+JBwerklEzeZlqLNEvcmAh2tKRfj/1sPMy9kjU=",
+        "lastModified": 1797926507,
+        "narHash": "sha256-0Qsvz6h4UGgx0/x7LWZCLx6a0b3fq3C3bkSdLRtUSrc=",
         "owner": "jof",
         "repo": "cdemu",
-        "rev": "14fc92bc1c09ccaae8938d23214eb683dbf10dfc",
+        "rev": "56a304bb0b577ecdb6154a9ffcf312f924c2c799",
         "type": "github"
       },
       "original": {

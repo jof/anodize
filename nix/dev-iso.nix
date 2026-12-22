@@ -7,11 +7,17 @@
 
 { config, lib, pkgs, cdemu-src, ... }:
 let
-  # Build cdemu-daemon from the custom fork (multi-session recording fixes).
-  # Reuses nixpkgs' cdemu-daemon derivation, only replacing the source tree.
-  cdemu-daemon = pkgs.cdemu-daemon.overrideAttrs (old: {
+  # Build cdemu from the custom fork (multi-session recording fixes), daemon
+  # and libmirage both: libmirage turns the images into a disc, so it decides
+  # which sessions a loaded disc has and where they are. Reuses the nixpkgs
+  # derivations, only replacing the source trees.
+  libmirage = pkgs.libmirage.overrideAttrs (old: {
+    version = "3.3.1-anodize";
+    src = "${cdemu-src}/libmirage";
+  });
+  cdemu-daemon = (pkgs.cdemu-daemon.override { inherit libmirage; }).overrideAttrs (old: {
+    version = "3.3.1-anodize";
     src = "${cdemu-src}/cdemu-daemon";
-    patches = (old.patches or [ ]) ++ [ ./cdemu-bdr-layout.patch ];
   });
 in
 {
@@ -145,14 +151,16 @@ in
         # NOTE: 9p mapped-xattr stores guest permissions in extended
         # attributes.  cdemu creates files that end up owned by the host
         # UID with 0600 mode, making them unreadable on the next boot.
-        # The host must strip xattrs between boots:
-        #   for f in dev-disc/*.iso; do xattr -c "$f"; chmod 666 "$f"; done
+        # The Makefile's qemu targets run scripts/dev-disc-perms.sh on the
+        # host before each boot to strip them.
         if [ -s "$share/test-bdr.iso" ]; then
           # Build file list: base image + any additional session files
           # cdemu's ISO writer creates test-bdr-SS-TT.iso for session SS track TT
           files="'$share/test-bdr.iso'"
-          # The session number starts again when an image is loaded, so sort by
-          # the track number, which does not.
+          # Sort by the track number. Discs burned before cdemu kept the
+          # session count across a reload restart their session numbers
+          # (test-bdr-02-04.iso is track 4), so the session number does not
+          # give the order.
           for f in $(ls "$share"/test-bdr-*.iso 2>/dev/null | sort -t- -k4,4n); do
             files="$files, '$f'"
           done
